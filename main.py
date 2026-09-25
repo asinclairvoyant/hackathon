@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import ast
 import hashlib
 import json
 import os
@@ -96,12 +95,13 @@ def copy_skills_to_output(skills_dir: Path, output_dir: Path) -> Path:
 
 
 def load_root_modules(requirements_dir: Path) -> list[RequirementModule]:
-    """Load every requirement leaf in depth-first source order.
+    """Load every requirement leaf in stable dependency order.
 
     The public function name is kept for compatibility with existing runners,
     but a module now represents one leaf rather than one direct child of ROOT.
     Each leaf also carries its ancestor metadata so the model retains the
-    business context that used to arrive as part of a whole subtree.
+    business context that used to arrive as part of a whole subtree. Depth-first
+    source order is used to break ties after leaf dependencies are honored.
     """
     requirements_path = requirements_dir / "requirements.yaml"
     if not requirements_path.is_file():
@@ -139,7 +139,56 @@ def load_root_modules(requirements_dir: Path) -> list[RequirementModule]:
     for child in children:
         walk(child, root_context)
 
-    total = len(leaves)
+    leaf_by_id: dict[str, tuple[dict[str, Any], tuple[dict[str, Any], ...]]] = {}
+    source_positions: dict[str, int] = {}
+    for position, leaf_record in enumerate(leaves):
+        leaf = leaf_record[0]
+        leaf_id = str(leaf.get("id") or leaf.get("req_id") or "").strip()
+        if leaf_id in leaf_by_id:
+            raise ValueError(f"Duplicate leaf requirement id: {leaf_id}")
+        leaf_by_id[leaf_id] = leaf_record
+        source_positions[leaf_id] = position
+
+    indegree = {leaf_id: 0 for leaf_id in leaf_by_id}
+    dependents: dict[str, list[str]] = {leaf_id: [] for leaf_id in leaf_by_id}
+    for leaf_id, (leaf, _) in leaf_by_id.items():
+        dependency_ids = {
+            str(value).strip()
+            for value in (leaf.get("dependencies") or [])
+            if str(value).strip()
+        }
+        for dependency_id in dependency_ids:
+            if dependency_id not in leaf_by_id:
+                raise ValueError(
+                    f"Leaf requirement {leaf_id} depends on unknown or non-leaf "
+                    f"requirement {dependency_id}"
+                )
+            indegree[leaf_id] += 1
+            dependents[dependency_id].append(leaf_id)
+
+    ready = sorted(
+        (leaf_id for leaf_id, degree in indegree.items() if degree == 0),
+        key=source_positions.__getitem__,
+    )
+    ordered_ids: list[str] = []
+    while ready:
+        leaf_id = ready.pop(0)
+        ordered_ids.append(leaf_id)
+        for dependent_id in sorted(dependents[leaf_id], key=source_positions.__getitem__):
+            indegree[dependent_id] -= 1
+            if indegree[dependent_id] == 0:
+                ready.append(dependent_id)
+        ready.sort(key=source_positions.__getitem__)
+
+    if len(ordered_ids) != len(leaf_by_id):
+        cycle_ids = sorted(
+            (leaf_id for leaf_id, degree in indegree.items() if degree > 0),
+            key=source_positions.__getitem__,
+        )
+        raise ValueError(f"Leaf requirement dependency cycle detected: {cycle_ids}")
+
+    ordered_leaves = [leaf_by_id[leaf_id] for leaf_id in ordered_ids]
+    total = len(ordered_leaves)
     return [
         RequirementModule(
             index=index,
@@ -149,7 +198,7 @@ def load_root_modules(requirements_dir: Path) -> list[RequirementModule]:
             subtree=leaf,
             ancestor_path=ancestors,
         )
-        for index, (leaf, ancestors) in enumerate(leaves, start=1)
+        for index, (leaf, ancestors) in enumerate(ordered_leaves, start=1)
     ]
 
 
@@ -213,10 +262,13 @@ def _test_developer_instructions(skills_dir: Path) -> str:
 
         {_shared_developer_instructions(skills_dir)}
 
-        Use the Python standard-library unittest framework. Each prescribed file must contain at
-        least one unittest test method. It may contain as many test cases as the matching scenario
-        needs, but must not cover scenarios assigned to other files. Do not use parameterization,
-        generated cases, skips, expected failures, or placeholder assertions.
+        Use the template's JavaScript Playwright framework. Each prescribed `.spec.js` file must
+        contain at least one direct Playwright `test(...)` case. It may contain as many test cases
+        as the matching scenario needs, but must not cover scenarios assigned to other files. Do
+        not use focused, skipped, expected-failure, parameterized, generated, or placeholder cases.
+        If dependencies are absent, use the existing backend and frontend lockfiles to install them;
+        do not alter package manifests or lockfiles. Ensure the configured Playwright browser is
+        available before running discovery.
         Register exactly one traceability test record per scenario and set its scenario_id.
 
         After checking test discovery, commit the tests and traceability records as one checkpoint.
@@ -302,12 +354,6 @@ def _scenario_test_specs(module: RequirementModule) -> list[ScenarioTestSpec]:
             while scenario_id in explicit_ids or scenario_id in seen_ids:
                 scenario_id = f"{base_id}-{suffix}"
                 suffix += 1
-            print(
-                f"[codex][scenario-warning] Scenario {index} in {module.node_id} has no id; "
-                f"using generated id {scenario_id}",
-                file=sys.stderr,
-                flush=True,
-            )
         if scenario_id in seen_ids:
             raise ValueError(f"Duplicate scenario id in {module.node_id}: {scenario_id}")
         seen_ids.add(scenario_id)
@@ -318,7 +364,7 @@ def _scenario_test_specs(module: RequirementModule) -> list[ScenarioTestSpec]:
             ScenarioTestSpec(
                 scenario_id=scenario_id,
                 scenario_name=scenario_name,
-                test_file=f"tests/requirements/{leaf_slug}/test_{stem}.py",
+                test_file=f"backend/test-e2e/requirements/{leaf_slug}/scenario_{stem}.spec.js",
             )
         )
     return specs
@@ -333,12 +379,12 @@ def _module_prompt(
     test_specs: list[ScenarioTestSpec],
 ) -> str:
     completed_yaml, current_yaml = _requirements_yaml(module, completed_modules)
+    test_command = _playwright_command_text(test_specs)
     tests_yaml = yaml.safe_dump(
         [
             {
                 "scenario_id": spec.scenario_id,
                 "test_file": spec.test_file,
-                "run_command": f"{sys.executable} -m unittest {spec.test_file} -v",
             }
             for spec in test_specs
         ],
@@ -357,7 +403,7 @@ def _module_prompt(
         {git_handoff}
         ```
 
-        The following is the requirements.yaml content visible up to this leaf in depth-first
+        The following is the requirements.yaml content visible up to this leaf in dependency-aware
         execution order. Requirements in the first section are already completed: do not
         reimplement them, but preserve their behavior and use their original text as compatibility
         context. The second section is the only requirement to implement in this session.
@@ -377,8 +423,13 @@ def _module_prompt(
         {tests_yaml}
         ```
 
+        Leaf test command:
+        ```text
+        {test_command}
+        ```
+
         Your first shell checks must be `git status --short` and `git log -5 --oneline`.
-        Implement the requirement and run every listed command. Fix product code until all tests
+        Implement the requirement and run the leaf test command. Fix product code until all tests
         pass, but do not commit in this turn; the runner owns the pass gate. Do not start a
         long-running server.
         """
@@ -395,6 +446,7 @@ def _test_prompt(
 ) -> str:
     completed_yaml, current_yaml = _requirements_yaml(module, completed_modules)
     scenarios = module.subtree.get("scenarios", [])
+    discovery_command = _playwright_list_command_text(test_specs)
     mappings = [
         {
             "scenario_id": spec.scenario_id,
@@ -436,17 +488,21 @@ def _test_prompt(
         {yaml.safe_dump(mappings, allow_unicode=True, sort_keys=False).strip()}
         ```
 
-        Create every listed test file and no other `test_*.py` file in this leaf's test directory.
-        Each file must use unittest.TestCase (or IsolatedAsyncioTestCase) and contain one or more
-        test methods covering only its matching scenario's GIVEN/WHEN/THEN behavior. Split a
-        scenario into multiple test methods whenever useful. Helpers may have names that do not
-        start with `test_`.
+        Create every listed test file and no other `*.spec.js` file in this leaf's test directory.
+        Each file must use CommonJS `require('@playwright/test')` and contain one or more direct
+        `test(...)` cases covering only its matching scenario's GIVEN/WHEN/THEN behavior. Split a
+        scenario into multiple test cases whenever useful. Use accessible roles and names from the
+        requirement instead of implementation-specific selectors.
 
         Do not modify product implementation. Use the traceability skill to register one test row
         per mapping with req_id={module.node_id}, the exact scenario_id and file_path. Verify that
-        unittest discovers at least one test per file. Commit the test phase only after the mapping
-        is complete. Your first shell checks must be `git status --short` and
-        `git log -5 --oneline`.
+        Playwright `--list` discovers at least one test per file. Do not use `test.skip`,
+        `test.fixme`, `test.fail`, `test.only`, or generated/parameterized cases. Commit the test
+        phase only after this discovery command succeeds and lists every file:
+        ```text
+        {discovery_command}
+        ```
+        Your first shell checks must be `git status --short` and `git log -5 --oneline`.
         """
     ).strip()
 
@@ -688,7 +744,7 @@ def _validate_scenario_tests(
     leaf_dir = output_dir / Path(test_specs[0].test_file).parent
     actual_paths = {
         path.relative_to(output_dir).as_posix()
-        for path in leaf_dir.rglob("test_*.py")
+        for path in leaf_dir.rglob("*.spec.js")
         if path.is_file()
     } if leaf_dir.is_dir() else set()
     if actual_paths != expected_paths:
@@ -700,49 +756,23 @@ def _validate_scenario_tests(
     for spec in test_specs:
         path = output_dir / spec.test_file
         source = path.read_text(encoding="utf-8")
-        try:
-            tree = ast.parse(source, filename=spec.test_file)
-        except SyntaxError as exc:
-            raise RuntimeError(f"Invalid Python test {spec.test_file}: {exc}") from exc
-
-        test_nodes = [
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.name.startswith("test_")
-        ]
-        if not test_nodes:
+        if "@playwright/test" not in source:
+            raise RuntimeError(f"Playwright import is missing from {spec.test_file}")
+        direct_test_cases = re.findall(r"(?m)(?<![\w.])test\s*\(", source)
+        if not direct_test_cases:
             raise RuntimeError(
                 f"{spec.scenario_id} must map to at least one test case in {spec.test_file}"
             )
-
-        unittest_methods: set[str] = set()
-        for class_node in (node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)):
-            base_names = [ast.unparse(base) for base in class_node.bases]
-            if not any(name.endswith("TestCase") for name in base_names):
-                continue
-            unittest_methods.update(
-                child.name
-                for child in class_node.body
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
-                and child.name.startswith("test_")
-            )
-        test_names = {node.name for node in test_nodes}
-        if unittest_methods != test_names:
+        forbidden = re.search(
+            r"\btest\s*\.\s*(?:skip|fixme|fail|only|each)\b|"
+            r"\btest\s*\.\s*describe\s*\.\s*(?:skip|only)\b",
+            source,
+        )
+        if forbidden:
             raise RuntimeError(
-                f"Every test case in {spec.test_file} must be defined on a unittest TestCase; "
-                f"found={sorted(test_names)}, valid={sorted(unittest_methods)}"
+                f"Focused, skipped, expected-failure, or generated Playwright tests are not "
+                f"allowed in {spec.test_file}: {forbidden.group(0)}"
             )
-
-        for test_node in test_nodes:
-            decorator_text = " ".join(
-                ast.unparse(item) for item in test_node.decorator_list
-            ).lower()
-            if any(marker in decorator_text for marker in ("skip", "expectedfailure", "parametrize")):
-                raise RuntimeError(
-                    f"Skipped or parameterized scenario test is not allowed: "
-                    f"{spec.test_file}::{test_node.name}"
-                )
 
 
 def _test_file_hashes(
@@ -791,45 +821,191 @@ def _assert_test_phase_scope(
         )
 
 
+def _playwright_targets(test_specs: list[ScenarioTestSpec]) -> list[str]:
+    return [Path(spec.test_file).relative_to("backend").as_posix() for spec in test_specs]
+
+
+def _playwright_command(test_specs: list[ScenarioTestSpec]) -> list[str]:
+    return [
+        "npm",
+        "run",
+        "--silent",
+        "test:e2e",
+        "--",
+        "--reporter=json",
+        *_playwright_targets(test_specs),
+    ]
+
+
+def _playwright_list_command(test_specs: list[ScenarioTestSpec]) -> list[str]:
+    return [
+        "npm",
+        "run",
+        "--silent",
+        "test:e2e",
+        "--",
+        "--list",
+        *_playwright_targets(test_specs),
+    ]
+
+
+def _playwright_command_text(test_specs: list[ScenarioTestSpec]) -> str:
+    return "cd backend && " + " ".join(_playwright_command(test_specs))
+
+
+def _playwright_list_command_text(test_specs: list[ScenarioTestSpec]) -> str:
+    return "cd backend && " + " ".join(_playwright_list_command(test_specs))
+
+
+def _validate_playwright_discovery(
+    output_dir: Path,
+    test_specs: list[ScenarioTestSpec],
+) -> None:
+    timeout_seconds = max(1, int(os.environ.get("ARCBENCH_SCENARIO_TEST_TIMEOUT", "120")))
+    command = _playwright_list_command(test_specs)
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=str(output_dir / "backend"),
+            env=os.environ.copy(),
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_seconds,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(
+            f"Playwright discovery could not run: {_playwright_list_command_text(test_specs)}: {exc}"
+        ) from exc
+    output = "\n".join(
+        part for part in (completed.stdout.strip(), completed.stderr.strip()) if part
+    )
+    missing_files = [
+        target
+        for target in _playwright_targets(test_specs)
+        if target not in output.replace("\\", "/")
+    ]
+    total_match = re.search(r"Total:\s+(\d+)\s+tests?\s+in\s+(\d+)\s+files?", output)
+    enough_tests = total_match is not None and int(total_match.group(1)) >= len(test_specs)
+    exact_files = total_match is not None and int(total_match.group(2)) == len(test_specs)
+    if completed.returncode != 0 or missing_files or not enough_tests or not exact_files:
+        raise RuntimeError(
+            f"Playwright discovery failed (exit={completed.returncode}, missing={missing_files}):\n"
+            f"{output or '(no output)'}"
+        )
+
+
+def _parse_playwright_json(output: str) -> dict[str, Any] | None:
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"\{", output):
+        try:
+            payload, _ = decoder.raw_decode(output[match.start() :])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict) and isinstance(payload.get("suites"), list):
+            return payload
+    return None
+
+
+def _playwright_test_records(payload: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    records: list[tuple[str, dict[str, Any]]] = []
+
+    def walk_suite(suite: dict[str, Any], inherited_file: str = "") -> None:
+        suite_file = str(suite.get("file") or inherited_file)
+        for spec_record in suite.get("specs", []):
+            if not isinstance(spec_record, dict):
+                continue
+            spec_file = str(spec_record.get("file") or suite_file)
+            for test_record in spec_record.get("tests", []):
+                if isinstance(test_record, dict):
+                    records.append((spec_file.replace("\\", "/"), test_record))
+        for child in suite.get("suites", []):
+            if isinstance(child, dict):
+                walk_suite(child, suite_file)
+
+    for suite in payload.get("suites", []):
+        if isinstance(suite, dict):
+            walk_suite(suite)
+    return records
+
+
 def _run_scenario_tests(
     output_dir: Path,
     test_specs: list[ScenarioTestSpec],
 ) -> tuple[bool, str]:
     timeout_seconds = max(1, int(os.environ.get("ARCBENCH_SCENARIO_TEST_TIMEOUT", "120")))
-    reports: list[str] = []
-    all_passed = True
-    for spec in test_specs:
-        command = [sys.executable, "-m", "unittest", spec.test_file, "-v"]
-        env = os.environ.copy()
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        try:
-            completed = subprocess.run(
-                command,
-                cwd=str(output_dir),
-                env=env,
-                check=False,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_seconds,
-            )
-            output = "\n".join(part for part in (completed.stdout.strip(), completed.stderr.strip()) if part)
-            ran_match = re.search(r"Ran (\d+) tests?\b", output)
-            ran_at_least_one = ran_match is not None and int(ran_match.group(1)) >= 1
-            skipped = re.search(r"\bskipped\s*=", output, re.IGNORECASE) is not None
-            passed = completed.returncode == 0 and ran_at_least_one and not skipped
-            reports.append(
-                f"$ {' '.join(command)}\nexit={completed.returncode}\n{output or '(no output)'}"
-            )
-        except subprocess.TimeoutExpired as exc:
-            passed = False
-            reports.append(
-                f"$ {' '.join(command)}\nTIMEOUT after {timeout_seconds}s\n"
-                f"{(exc.stdout or '')}{(exc.stderr or '')}"
-            )
-        all_passed = all_passed and passed
-    return all_passed, "\n\n".join(reports)[-12000:]
+    command = _playwright_command(test_specs)
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=str(output_dir / "backend"),
+            env=os.environ.copy(),
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_seconds,
+        )
+    except subprocess.TimeoutExpired as exc:
+        report = (
+            f"$ {_playwright_command_text(test_specs)}\n"
+            f"TIMEOUT after {timeout_seconds}s\n{(exc.stdout or '')}{(exc.stderr or '')}"
+        )
+        return False, report[-12000:]
+    except OSError as exc:
+        report = f"$ {_playwright_command_text(test_specs)}\nEXECUTION ERROR: {exc}"
+        return False, report[-12000:]
+
+    combined_output = "\n".join(
+        part for part in (completed.stdout.strip(), completed.stderr.strip()) if part
+    )
+    payload = _parse_playwright_json(completed.stdout)
+    if payload is None:
+        report = (
+            f"$ {_playwright_command_text(test_specs)}\nexit={completed.returncode}\n"
+            f"Playwright JSON report was not found.\n{combined_output or '(no output)'}"
+        )
+        return False, report[-12000:]
+
+    records = _playwright_test_records(payload)
+    counts = {spec.test_file: 0 for spec in test_specs}
+    all_records_passed = True
+    for source_file, test_record in records:
+        normalized_source = source_file.replace("\\", "/")
+        for spec in test_specs:
+            target = Path(spec.test_file).relative_to("backend").as_posix()
+            if normalized_source.endswith(target):
+                counts[spec.test_file] += 1
+                break
+        results = [item for item in test_record.get("results", []) if isinstance(item, dict)]
+        final_status = str(results[-1].get("status") or "") if results else ""
+        expected_status = str(test_record.get("expectedStatus") or "passed")
+        if expected_status != "passed" or final_status != "passed":
+            all_records_passed = False
+
+    stats = payload.get("stats") if isinstance(payload.get("stats"), dict) else {}
+    no_skips_or_failures = all(int(stats.get(key) or 0) == 0 for key in ("skipped", "unexpected", "flaky"))
+    each_file_ran = all(count >= 1 for count in counts.values())
+    passed = (
+        completed.returncode == 0
+        and bool(records)
+        and each_file_ran
+        and all_records_passed
+        and no_skips_or_failures
+        and not payload.get("errors")
+    )
+    summary = (
+        f"Playwright cases={len(records)}, per_file={counts}, stats={stats}, "
+        f"all_passed={passed}"
+    )
+    report = (
+        f"$ {_playwright_command_text(test_specs)}\nexit={completed.returncode}\n"
+        f"{summary}\n{combined_output or '(no output)'}"
+    )
+    return passed, report[-12000:]
 
 
 def _repair_prompt(test_report: str, test_specs: list[ScenarioTestSpec]) -> str:
@@ -940,6 +1116,12 @@ def implement_modules(
                 phase="test",
             )
             _validate_scenario_tests(output_dir, module, test_specs)
+            _set_failure_context(
+                stage="scenario_test_discovery",
+                node_id=module.node_id,
+                phase="test",
+            )
+            _validate_playwright_discovery(output_dir, test_specs)
             _set_failure_context(
                 stage="test_checkpoint",
                 node_id=module.node_id,
