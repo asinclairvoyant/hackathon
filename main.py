@@ -65,13 +65,23 @@ def parse_args() -> argparse.Namespace:
 
 def copy_template_contents(template_dir: Path, output_dir: Path) -> None:
     """Copy the bundled template's children into the output directory."""
+    standard_app = all(
+        (output_dir / directory / "package.json").is_file()
+        for directory in ("frontend", "backend")
+    )
+    custom_app = (output_dir / "deploy.sh").is_file()
+    if standard_app or custom_app:
+        # ARC-Bench places an evolution baseline directly in output_dir. Never
+        # merge starter files into an existing application: copytree's default
+        # behavior would overwrite same-named product files before Git can
+        # record or protect them.
+        return
+
     if not template_dir.is_dir():
         # ARC-Bench assembles the authoritative task template before invoking
         # the agent (and evolution runs already contain the previous-stage
         # application). Reference archives intentionally omit a duplicate
         # template directory, so preserve the prepared output in that case.
-        if output_dir.is_dir() and any(output_dir.iterdir()):
-            return
         raise FileNotFoundError(f"Starter template directory not found: {template_dir}")
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -256,9 +266,9 @@ def _test_developer_instructions(skills_dir: Path) -> str:
     return textwrap.dedent(
         f"""
         You are the test agent for one ARC-Bench requirement leaf. Your only product change is to
-        create the prescribed Python acceptance-test files. Do not implement or modify application
-        behavior. Tests must express the supplied scenarios faithfully, not merely inspect that
-        source files or strings exist.
+        create the prescribed JavaScript Playwright acceptance-test files. Do not implement or
+        modify application behavior. Tests must express the supplied scenarios faithfully, not
+        merely inspect that source files or strings exist.
 
         {_shared_developer_instructions(skills_dir)}
 
@@ -693,11 +703,23 @@ def _prepare_checkpoint_repo(output_dir: Path, skills_dir: Path) -> None:
     # A newly assembled target gets a clean baseline commit. Existing evolution
     # repositories retain their history; ensure-repo only refreshes identity and
     # the managed ignore rules without swallowing pending work into an "init" commit.
+    existing_repo_has_head = False
+    if (output_dir / ".git").exists():
+        completed = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=str(output_dir),
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        existing_repo_has_head = completed.returncode == 0 and bool(completed.stdout.strip())
     _run_checkpoint(
         output_dir,
         skills_dir,
         "ensure-repo",
-        no_initial_commit=(output_dir / ".git").exists(),
+        no_initial_commit=existing_repo_has_head,
     )
 
 
@@ -825,6 +847,12 @@ def _playwright_targets(test_specs: list[ScenarioTestSpec]) -> list[str]:
     return [Path(spec.test_file).relative_to("backend").as_posix() for spec in test_specs]
 
 
+def _playwright_report_paths(spec: ScenarioTestSpec) -> tuple[str, ...]:
+    backend_relative = Path(spec.test_file).relative_to("backend").as_posix()
+    test_dir_relative = Path(backend_relative).relative_to("test-e2e").as_posix()
+    return backend_relative, test_dir_relative, Path(test_dir_relative).name
+
+
 def _playwright_command(test_specs: list[ScenarioTestSpec]) -> list[str]:
     return [
         "npm",
@@ -882,12 +910,16 @@ def _validate_playwright_discovery(
     output = "\n".join(
         part for part in (completed.stdout.strip(), completed.stderr.strip()) if part
     )
+    normalized_output = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", output).replace("\\", "/")
     missing_files = [
-        target
-        for target in _playwright_targets(test_specs)
-        if target not in output.replace("\\", "/")
+        spec.test_file
+        for spec in test_specs
+        if not any(path in normalized_output for path in _playwright_report_paths(spec))
     ]
-    total_match = re.search(r"Total:\s+(\d+)\s+tests?\s+in\s+(\d+)\s+files?", output)
+    total_match = re.search(
+        r"Total:\s+(\d+)\s+tests?\s+in\s+(\d+)\s+files?",
+        normalized_output,
+    )
     enough_tests = total_match is not None and int(total_match.group(1)) >= len(test_specs)
     exact_files = total_match is not None and int(total_match.group(2)) == len(test_specs)
     if completed.returncode != 0 or missing_files or not enough_tests or not exact_files:
@@ -976,8 +1008,10 @@ def _run_scenario_tests(
     for source_file, test_record in records:
         normalized_source = source_file.replace("\\", "/")
         for spec in test_specs:
-            target = Path(spec.test_file).relative_to("backend").as_posix()
-            if normalized_source.endswith(target):
+            if any(
+                normalized_source.endswith(path)
+                for path in _playwright_report_paths(spec)
+            ):
                 counts[spec.test_file] += 1
                 break
         results = [item for item in test_record.get("results", []) if isinstance(item, dict)]

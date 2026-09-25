@@ -155,7 +155,6 @@ def _ensure_arc_gitignore(project_dir: Path) -> Path:
             "frontend/dist-ssr/",
             "__pycache__/",
             "*.py[cod]",
-            ".pytest_cache/",
             "*.db",
             ".env",
             ".arc/*",
@@ -227,13 +226,15 @@ def _ensure_repo(project_dir: Path, runner_events_path: Path, *, create_initial_
 
 def _commit(project_dir: Path, runner_events_path: Path, message: str) -> bool:
     _run_git(project_dir, ["add", "."])
+    staged = _run_git(project_dir, ["diff", "--cached", "--quiet"], check=False)
+    if staged.returncode == 0:
+        return False
+    if staged.returncode != 1:
+        raise RuntimeError(staged.stderr.strip() or staged.stdout.strip() or "git diff failed")
     result = _run_git(project_dir, ["commit", "-m", message], check=False)
     if result.returncode == 0:
         _emit_refresh_signal(runner_events_path, reason="git_commit", commit_history=True, preview=True)
         return True
-    output = (result.stdout + result.stderr).lower()
-    if "nothing to commit" in output:
-        return False
     raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "git commit failed")
 
 
