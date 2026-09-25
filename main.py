@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import shutil
+import subprocess
 import sys
 import textwrap
 from dataclasses import dataclass
@@ -164,12 +165,22 @@ def _developer_instructions(skills_dir: Path) -> str:
         ask for or read the complete requirements.yaml. Preserve work completed for earlier leaves,
         make practical code changes, and leave the application runnable.
 
+        This is a fresh session for the leaf. Before editing any file, inspect the handoff with
+        `git status --short` and `git log -5 --oneline`. Treat the checked-in application and commit
+        history as the source of truth for earlier leaves.
+
         ARC-Bench skills are available in {skills_dir}:
         - Read arcbench-runtime-signals/SKILL.md to report module progress when useful.
         - Read arcbench-traceability/SKILL.md when recording generated interfaces or tests.
-        - Read arcbench-checkpoint/SKILL.md when creating a coherent git checkpoint.
+        - Read arcbench-checkpoint/SKILL.md before creating the required git checkpoint.
         Run their scripts from the current project with --project-dir .; do not hand-write
         runner events or traceability JSON when a bundled script covers the action.
+
+        At the very end, after relevant validation, review the diff and create exactly one coherent
+        checkpoint for this leaf. Use a one-line message in the form
+        `<requirement-id> (implementation): <concise summary>`. Run the checkpoint skill's commit
+        command, then confirm the resulting HEAD and clean status. Do not edit files after that
+        final commit. Report the commit message and hash in the final response.
         """
     ).strip()
 
@@ -177,31 +188,147 @@ def _developer_instructions(skills_dir: Path) -> str:
 def _module_prompt(
     module: RequirementModule,
     requirements_dir: Path,
-    completed_ids: list[str],
+    completed_modules: list[RequirementModule],
     skills_dir: Path,
+    git_handoff: str,
 ) -> str:
-    completed = ", ".join(completed_ids) if completed_ids else "none"
+    def requirement_record(item: RequirementModule) -> dict[str, Any]:
+        return {
+            "id": item.node_id,
+            "name": item.name,
+            "ancestor_path": list(item.ancestor_path),
+            "requirement": item.subtree,
+        }
+
+    completed_yaml = yaml.safe_dump(
+        [requirement_record(item) for item in completed_modules],
+        allow_unicode=True,
+        sort_keys=False,
+    ).strip()
+    current_yaml = yaml.safe_dump(
+        requirement_record(module),
+        allow_unicode=True,
+        sort_keys=False,
+    ).strip()
     return textwrap.dedent(
         f"""
         Implement requirement leaf {module.index}/{module.total}: {module.node_id} - {module.name}
 
         Requirement source directory: {requirements_dir}
-        Previously completed requirement leaves: {completed}
         Skills directory: {skills_dir}
 
-        Ancestor path and inherited context (ROOT to immediate parent):
-        ```json
-        {json.dumps(module.ancestor_path, ensure_ascii=False, indent=2)}
+        Git handoff captured immediately before this session:
+        ```text
+        {git_handoff}
         ```
 
-        Implement this leaf requirement in the current target directory:
-        ```json
-        {json.dumps(module.subtree, ensure_ascii=False, indent=2)}
+        The following is the requirements.yaml content visible up to this leaf in depth-first
+        execution order. Requirements in the first section are already completed: do not
+        reimplement them, but preserve their behavior and use their original text as compatibility
+        context. The second section is the only requirement to implement in this session.
+
+        Already completed requirements (original YAML content):
+        ```yaml
+        {completed_yaml}
         ```
 
-        Finish by summarizing the files changed. Do not start a long-running server.
+        Requirement to complete now (original YAML content):
+        ```yaml
+        {current_yaml}
+        ```
+
+        Your first shell checks must be `git status --short` and `git log -5 --oneline`.
+        Finish by validating the work, committing this leaf with the checkpoint skill, and
+        summarizing the files changed plus the final commit. Do not start a long-running server.
         """
     ).strip()
+
+
+def _checkpoint_script(skills_dir: Path) -> Path:
+    script = skills_dir / "arcbench-checkpoint" / "scripts" / "arc_checkpoint.py"
+    if not script.is_file():
+        raise FileNotFoundError(f"Checkpoint script not found: {script}")
+    return script
+
+
+def _run_checkpoint(
+    output_dir: Path,
+    skills_dir: Path,
+    action: str,
+    *,
+    message: str | None = None,
+    no_initial_commit: bool = False,
+) -> dict[str, Any]:
+    command = [
+        sys.executable,
+        str(_checkpoint_script(skills_dir)),
+        action,
+        "--project-dir",
+        ".",
+    ]
+    if message is not None:
+        command.extend(("--message", message))
+    if no_initial_commit:
+        command.append("--no-initial-commit")
+    completed = subprocess.run(
+        command,
+        cwd=str(output_dir),
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if completed.returncode != 0:
+        detail = completed.stderr.strip() or completed.stdout.strip() or "checkpoint command failed"
+        raise RuntimeError(f"Checkpoint {action} failed: {detail}")
+    try:
+        result = json.loads(completed.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Checkpoint {action} returned invalid JSON: {completed.stdout!r}") from exc
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        raise RuntimeError(f"Checkpoint {action} failed: {result!r}")
+    return result
+
+
+def _prepare_checkpoint_repo(output_dir: Path, skills_dir: Path) -> None:
+    # A newly assembled target gets a clean baseline commit. Existing evolution
+    # repositories retain their history; ensure-repo only refreshes identity and
+    # the managed ignore rules without swallowing pending work into an "init" commit.
+    _run_checkpoint(
+        output_dir,
+        skills_dir,
+        "ensure-repo",
+        no_initial_commit=(output_dir / ".git").exists(),
+    )
+
+
+def _git_handoff(output_dir: Path) -> str:
+    commands = (
+        ("status", ["git", "status", "--short"]),
+        ("recent commits", ["git", "log", "-5", "--oneline"]),
+    )
+    sections: list[str] = []
+    for label, command in commands:
+        completed = subprocess.run(
+            command,
+            cwd=str(output_dir),
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        content = completed.stdout.strip()
+        if completed.returncode != 0:
+            content = completed.stderr.strip() or f"command exited {completed.returncode}"
+        sections.append(f"{label}:\n{content or '(clean/empty)'}")
+    return "\n\n".join(sections)
+
+
+def _fallback_commit_message(module: RequirementModule) -> str:
+    summary = " ".join(module.name.split()) or "complete requirement leaf"
+    return f"{module.node_id} (implementation): {summary}"[:160]
 
 
 def implement_modules(
@@ -212,24 +339,51 @@ def implement_modules(
 ) -> None:
     model = os.environ.get("MODEL", "").strip() or None
     api_key = os.environ.get("OPENAI_API_KEY", "").strip()
-    completed_ids: list[str] = []
+    completed_modules: list[RequirementModule] = []
+
+    _prepare_checkpoint_repo(output_dir, skills_dir)
 
     with Codex(config=_codex_config(CodexConfig)) as codex:
         if api_key:
             codex.login_api_key(api_key)
-        thread = codex.thread_start(
-            cwd=str(output_dir),
-            sandbox=Sandbox.full_access,
-            approval_mode=ApprovalMode.deny_all,
-            model=model,
-            developer_instructions=_developer_instructions(skills_dir),
-        )
         for module in modules:
             print(f"[codex] Implementing leaf {module.index}/{module.total}: {module.node_id}", flush=True)
-            result = thread.run(_module_prompt(module, requirements_dir, completed_ids, skills_dir))
+            handoff = _git_handoff(output_dir)
+            thread = codex.thread_start(
+                cwd=str(output_dir),
+                sandbox=Sandbox.full_access,
+                approval_mode=ApprovalMode.deny_all,
+                model=model,
+                developer_instructions=_developer_instructions(skills_dir),
+            )
+            result = thread.run(
+                _module_prompt(module, requirements_dir, completed_modules, skills_dir, handoff)
+            )
             if getattr(result, "error", None) is not None:
                 raise RuntimeError(f"Codex failed on {module.node_id}: {result.error}")
-            completed_ids.append(module.node_id)
+
+            # The leaf agent is required to commit its own summarized checkpoint.
+            # This fallback captures any remaining changes if a compatible model
+            # omitted that final tool action, so the next isolated session always
+            # receives a committed handoff.
+            checkpoint = _run_checkpoint(
+                output_dir,
+                skills_dir,
+                "commit",
+                message=_fallback_commit_message(module),
+            )
+            status = _run_checkpoint(output_dir, skills_dir, "status")
+            if str(status.get("status") or "").strip():
+                raise RuntimeError(
+                    f"Workspace is still dirty after checkpointing {module.node_id}: "
+                    f"{status['status']}"
+                )
+            commit_kind = "fallback commit" if checkpoint.get("committed") else "agent commit"
+            print(
+                f"[codex] Checkpointed {module.node_id} ({commit_kind}): {checkpoint.get('head')}",
+                flush=True,
+            )
+            completed_modules.append(module)
 
 
 def main() -> int:
