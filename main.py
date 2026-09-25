@@ -280,14 +280,34 @@ def _scenario_test_specs(module: RequirementModule) -> list[ScenarioTestSpec]:
         raise ValueError(f"Requirement leaf {module.node_id} must contain at least one scenario")
 
     leaf_slug = _safe_identifier(module.node_id)
-    seen_ids: set[str] = set()
-    specs: list[ScenarioTestSpec] = []
+    explicit_ids: set[str] = set()
     for index, scenario in enumerate(raw_scenarios, start=1):
         if not isinstance(scenario, dict):
             raise ValueError(f"Scenario {index} in {module.node_id} must be a mapping")
+        explicit_id = str(scenario.get("id") or scenario.get("scenario_id") or "").strip()
+        if not explicit_id:
+            continue
+        if explicit_id in explicit_ids:
+            raise ValueError(f"Duplicate scenario id in {module.node_id}: {explicit_id}")
+        explicit_ids.add(explicit_id)
+
+    seen_ids: set[str] = set()
+    specs: list[ScenarioTestSpec] = []
+    for index, scenario in enumerate(raw_scenarios, start=1):
         scenario_id = str(scenario.get("id") or scenario.get("scenario_id") or "").strip()
         if not scenario_id:
-            raise ValueError(f"Scenario {index} in {module.node_id} has no id")
+            base_id = f"{module.node_id}-SCN-{index}"
+            scenario_id = base_id
+            suffix = 2
+            while scenario_id in explicit_ids or scenario_id in seen_ids:
+                scenario_id = f"{base_id}-{suffix}"
+                suffix += 1
+            print(
+                f"[codex][scenario-warning] Scenario {index} in {module.node_id} has no id; "
+                f"using generated id {scenario_id}",
+                file=sys.stderr,
+                flush=True,
+            )
         if scenario_id in seen_ids:
             raise ValueError(f"Duplicate scenario id in {module.node_id}: {scenario_id}")
         seen_ids.add(scenario_id)

@@ -34,7 +34,8 @@ of test methods as long as it contains at least one. The runner assigns determin
 rejects missing or extra scenario files, rejects
 parameterized/skipped tests, prevents the test agent from changing product files, and checkpoints
 the tests before implementation begins. Leaves without scenarios are rejected because their test
-gate would be undefined.
+gate would be undefined. A scenario may omit `id`/`scenario_id`; the runner then assigns a stable
+ID such as `REQ-1-1-1-SCN-1` and records that normalization as a warning.
 
 The implementation then runs in a separate session. Scenario test files are hash-protected, and
 the agent is forbidden to commit while it implements or repairs failures. The runner independently
