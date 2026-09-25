@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -32,6 +33,13 @@ class ScenarioTestSpec:
     scenario_id: str
     scenario_name: str
     test_file: str
+
+
+@dataclass(frozen=True)
+class PlaywrightCase:
+    source_file: str
+    line: int
+    title: str
 
 
 _FAILURE_CONTEXT: dict[str, str | None] = {
@@ -305,6 +313,27 @@ def _implement_developer_instructions(skills_dir: Path) -> str:
     ).strip()
 
 
+def _test_review_developer_instructions(skills_dir: Path) -> str:
+    return textwrap.dedent(
+        f"""
+        You are an independent test-review agent for one ARC-Bench requirement leaf. You are
+        invoked only after three implementation/test-gate failures. Determine whether the current
+        leaf's acceptance tests faithfully encode the supplied scenarios, seed fixtures, and
+        observable product behavior. A failing test is not automatically a bad test.
+
+        {_shared_developer_instructions(skills_dir)}
+
+        You may edit only the exact current-leaf `.spec.js` paths listed in the request, and only
+        when you can explain a concrete contradiction in the test's setup, operation, or expected
+        result. Do not edit product code, package manifests, lockfiles, Playwright configuration,
+        database helpers, tests for another leaf, skills, or traceability. Do not install packages,
+        run checkpoint/runtime-signal skills, or create a git commit. If the tests are valid, leave
+        every file unchanged. Finish with a concise review explaining each test change, or why no
+        change was warranted.
+        """
+    ).strip()
+
+
 def _requirement_record(item: RequirementModule) -> dict[str, Any]:
     return {
         "id": item.node_id,
@@ -513,6 +542,65 @@ def _test_prompt(
         {discovery_command}
         ```
         Your first shell checks must be `git status --short` and `git log -5 --oneline`.
+        """
+    ).strip()
+
+
+def _test_review_prompt(
+    module: RequirementModule,
+    completed_modules: list[RequirementModule],
+    git_handoff: str,
+    test_specs: list[ScenarioTestSpec],
+    failure_reports: list[str],
+) -> str:
+    completed_yaml, current_yaml = _requirements_yaml(module, completed_modules)
+    mappings = [
+        {
+            "scenario_id": spec.scenario_id,
+            "scenario_name": spec.scenario_name,
+            "test_file": spec.test_file,
+        }
+        for spec in test_specs
+    ]
+    reports = "\n\n".join(
+        f"Attempt {index}:\n{report}" for index, report in enumerate(failure_reports, start=1)
+    )
+    return textwrap.dedent(
+        f"""
+        Review the acceptance tests for {module.node_id} - {module.name} after three failed
+        implementation gates.
+
+        Git handoff (the workspace intentionally contains uncommitted implementation work):
+        ```text
+        {git_handoff}
+        ```
+
+        Already completed requirements (compatibility context only):
+        ```yaml
+        {completed_yaml}
+        ```
+
+        Current leaf requirement and scenarios (authoritative):
+        ```yaml
+        {current_yaml}
+        ```
+
+        Exact scenario/test mapping and the only files you may edit:
+        ```yaml
+        {yaml.safe_dump(mappings, allow_unicode=True, sort_keys=False).strip()}
+        ```
+
+        Runner failure reports:
+        ```text
+        {reports[-24000:]}
+        ```
+
+        First run `git status --short` and `git log -5 --oneline`. Inspect the current tests,
+        relevant seed fixtures, and product behavior. For every questionable assertion, explicitly
+        reason through GIVEN state -> WHEN operation -> THEN expected state. Correct only tests
+        whose expected result or setup conflicts with the authoritative scenario or deterministic
+        fixtures. Preserve the one-file-per-scenario mapping and at least one direct `test(...)` per
+        file. Do not touch any other file and do not commit.
         """
     ).strip()
 
@@ -807,6 +895,96 @@ def _test_file_hashes(
     }
 
 
+def _hash_paths(output_dir: Path, relative_paths: set[str]) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    for relative_path in sorted(relative_paths):
+        path = output_dir / relative_path
+        if path.is_file():
+            hashes[relative_path] = hashlib.sha256(path.read_bytes()).hexdigest()
+        else:
+            hashes[relative_path] = "<missing>"
+    return hashes
+
+
+def _protected_test_infrastructure_paths(output_dir: Path) -> set[str]:
+    paths = {
+        "backend/playwright.config.js",
+        "backend/src/database/prepare_e2e.js",
+        "backend/src/database/test_harness.js",
+    }
+    test_root = output_dir / "backend" / "test-e2e"
+    if test_root.is_dir():
+        paths.update(
+            path.relative_to(output_dir).as_posix()
+            for path in test_root.rglob("*.spec.js")
+            if path.is_file()
+        )
+    return paths
+
+
+def _protected_test_infrastructure_hashes(output_dir: Path) -> dict[str, str]:
+    return _hash_paths(output_dir, _protected_test_infrastructure_paths(output_dir))
+
+
+def _assert_protected_test_infrastructure(
+    output_dir: Path,
+    expected_hashes: dict[str, str],
+    *,
+    allowed_changes: set[str] | None = None,
+) -> None:
+    allowed = allowed_changes or set()
+    current_paths = _protected_test_infrastructure_paths(output_dir)
+    expected_paths = set(expected_hashes)
+    unexpected_paths = (current_paths ^ expected_paths) - allowed
+    changed_paths = {
+        path
+        for path in current_paths & expected_paths
+        if path not in allowed
+        and _hash_paths(output_dir, {path})[path] != expected_hashes[path]
+    }
+    if unexpected_paths or changed_paths:
+        raise RuntimeError(
+            "Protected Playwright/DB test infrastructure changed: "
+            f"added_or_removed={sorted(unexpected_paths)}, modified={sorted(changed_paths)}"
+        )
+
+
+def _workspace_hashes(output_dir: Path) -> dict[str, str]:
+    completed = subprocess.run(
+        ["git", "ls-files", "-co", "--exclude-standard", "-z"],
+        cwd=str(output_dir),
+        check=False,
+        capture_output=True,
+    )
+    if completed.returncode != 0:
+        detail = completed.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(detail or "Unable to snapshot workspace files")
+    paths = {
+        raw.decode("utf-8", errors="surrogateescape")
+        for raw in completed.stdout.split(b"\0")
+        if raw
+    }
+    return _hash_paths(output_dir, paths)
+
+
+def _assert_review_scope(
+    before: dict[str, str],
+    after: dict[str, str],
+    allowed_test_files: set[str],
+) -> None:
+    changed = {
+        path
+        for path in set(before) | set(after)
+        if before.get(path, "<absent>") != after.get(path, "<absent>")
+    }
+    unexpected = changed - allowed_test_files
+    if unexpected:
+        raise RuntimeError(
+            "Test-review agent modified files outside the current leaf test scope: "
+            f"{sorted(unexpected)}"
+        )
+
+
 def _changed_files(output_dir: Path, start_head: str, end_head: str = "HEAD") -> list[str]:
     completed = subprocess.run(
         ["git", "diff", "--name-only", f"{start_head}..{end_head}"],
@@ -853,13 +1031,14 @@ def _playwright_report_paths(spec: ScenarioTestSpec) -> tuple[str, ...]:
     return backend_relative, test_dir_relative, Path(test_dir_relative).name
 
 
+def _playwright_cli() -> list[str]:
+    return ["node", "node_modules/@playwright/test/cli.js", "test"]
+
+
 def _playwright_command(test_specs: list[ScenarioTestSpec]) -> list[str]:
     return [
-        "npm",
-        "run",
-        "--silent",
-        "test:e2e",
-        "--",
+        *_playwright_cli(),
+        "--config=playwright.config.js",
         "--reporter=json",
         *_playwright_targets(test_specs),
     ]
@@ -867,22 +1046,29 @@ def _playwright_command(test_specs: list[ScenarioTestSpec]) -> list[str]:
 
 def _playwright_list_command(test_specs: list[ScenarioTestSpec]) -> list[str]:
     return [
-        "npm",
-        "run",
-        "--silent",
-        "test:e2e",
-        "--",
+        *_playwright_cli(),
+        "--config=playwright.config.js",
         "--list",
         *_playwright_targets(test_specs),
     ]
 
 
+def _playwright_json_list_command(test_specs: list[ScenarioTestSpec]) -> list[str]:
+    return [
+        *_playwright_cli(),
+        "--config=playwright.config.js",
+        "--list",
+        "--reporter=json",
+        *_playwright_targets(test_specs),
+    ]
+
+
 def _playwright_command_text(test_specs: list[ScenarioTestSpec]) -> str:
-    return "cd backend && " + " ".join(_playwright_command(test_specs))
+    return "cd backend && " + shlex.join(_playwright_command(test_specs))
 
 
 def _playwright_list_command_text(test_specs: list[ScenarioTestSpec]) -> str:
-    return "cd backend && " + " ".join(_playwright_list_command(test_specs))
+    return "cd backend && " + shlex.join(_playwright_list_command(test_specs))
 
 
 def _validate_playwright_discovery(
@@ -963,83 +1149,211 @@ def _playwright_test_records(payload: dict[str, Any]) -> list[tuple[str, dict[st
     return records
 
 
-def _run_scenario_tests(
-    output_dir: Path,
-    test_specs: list[ScenarioTestSpec],
-) -> tuple[bool, str]:
-    timeout_seconds = max(1, int(os.environ.get("ARCBENCH_SCENARIO_TEST_TIMEOUT", "120")))
-    command = _playwright_command(test_specs)
+def _playwright_cases(payload: dict[str, Any]) -> list[PlaywrightCase]:
+    cases: list[PlaywrightCase] = []
+
+    def walk_suite(suite: dict[str, Any], inherited_file: str = "", titles: tuple[str, ...] = ()) -> None:
+        suite_file = str(suite.get("file") or inherited_file).replace("\\", "/")
+        suite_title = str(suite.get("title") or "").strip()
+        next_titles = titles + ((suite_title,) if suite_title and not suite.get("file") else ())
+        for spec_record in suite.get("specs", []):
+            if not isinstance(spec_record, dict):
+                continue
+            source_file = str(spec_record.get("file") or suite_file).replace("\\", "/")
+            line = int(spec_record.get("line") or 0)
+            title = " ".join((*next_titles, str(spec_record.get("title") or "").strip())).strip()
+            if source_file and line > 0:
+                cases.append(PlaywrightCase(source_file=source_file, line=line, title=title))
+        for child in suite.get("suites", []):
+            if isinstance(child, dict):
+                walk_suite(child, suite_file, next_titles)
+
+    for suite in payload.get("suites", []):
+        if isinstance(suite, dict):
+            walk_suite(suite)
+
+    unique: dict[tuple[str, int], PlaywrightCase] = {}
+    for case in cases:
+        key = (case.source_file, case.line)
+        if key in unique:
+            raise RuntimeError(
+                f"Playwright discovery returned duplicate case location {case.source_file}:{case.line}"
+            )
+        unique[key] = case
+    return list(unique.values())
+
+
+def _run_captured(
+    command: list[str],
+    *,
+    cwd: Path,
+    timeout_seconds: int,
+    env: dict[str, str] | None = None,
+) -> tuple[subprocess.CompletedProcess[str] | None, str | None]:
     try:
-        completed = subprocess.run(
+        return subprocess.run(
             command,
-            cwd=str(output_dir / "backend"),
-            env=os.environ.copy(),
+            cwd=str(cwd),
+            env=env,
             check=False,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=timeout_seconds,
-        )
+        ), None
     except subprocess.TimeoutExpired as exc:
-        report = (
-            f"$ {_playwright_command_text(test_specs)}\n"
-            f"TIMEOUT after {timeout_seconds}s\n{(exc.stdout or '')}{(exc.stderr or '')}"
-        )
-        return False, report[-12000:]
+        output = f"{exc.stdout or ''}{exc.stderr or ''}"
+        return None, f"TIMEOUT after {timeout_seconds}s\n{output}"
     except OSError as exc:
-        report = f"$ {_playwright_command_text(test_specs)}\nEXECUTION ERROR: {exc}"
-        return False, report[-12000:]
+        return None, f"EXECUTION ERROR: {exc}"
 
-    combined_output = "\n".join(
-        part for part in (completed.stdout.strip(), completed.stderr.strip()) if part
+
+def _bounded_test_report(parts: list[str]) -> str:
+    report = "\n".join(parts)
+    limit = 48000
+    if len(report) <= limit:
+        return report
+    return (
+        report[:4000]
+        + "\n...[middle of runner report truncated; per-case summaries follow]...\n"
+        + report[-(limit - 4070) :]
     )
-    payload = _parse_playwright_json(completed.stdout)
-    if payload is None:
-        report = (
-            f"$ {_playwright_command_text(test_specs)}\nexit={completed.returncode}\n"
-            f"Playwright JSON report was not found.\n{combined_output or '(no output)'}"
-        )
-        return False, report[-12000:]
 
-    records = _playwright_test_records(payload)
+
+def _run_scenario_tests(
+    output_dir: Path,
+    test_specs: list[ScenarioTestSpec],
+) -> tuple[bool, str]:
+    timeout_seconds = max(1, int(os.environ.get("ARCBENCH_SCENARIO_TEST_TIMEOUT", "120")))
+    backend_dir = output_dir / "backend"
+    frontend_dir = output_dir / "frontend"
+    report_parts: list[str] = []
+
+    build_command = ["node", "node_modules/vite/bin/vite.js", "build"]
+    built, build_error = _run_captured(
+        build_command,
+        cwd=frontend_dir,
+        timeout_seconds=timeout_seconds,
+        env=os.environ.copy(),
+    )
+    report_parts.append(f"$ cd frontend && {shlex.join(build_command)}")
+    if build_error is not None:
+        report_parts.append(build_error)
+        return False, _bounded_test_report(report_parts)
+    build_output = "\n".join(
+        part for part in (built.stdout.strip(), built.stderr.strip()) if part
+    )
+    report_parts.append(f"exit={built.returncode}\n{build_output or '(no output)'}")
+    if built.returncode != 0:
+        return False, _bounded_test_report(report_parts)
+
+    list_command = _playwright_json_list_command(test_specs)
+    listed, list_error = _run_captured(
+        list_command,
+        cwd=backend_dir,
+        timeout_seconds=timeout_seconds,
+        env=os.environ.copy(),
+    )
+    report_parts.append(f"$ cd backend && {shlex.join(list_command)}")
+    if list_error is not None:
+        report_parts.append(list_error)
+        return False, _bounded_test_report(report_parts)
+    list_output = "\n".join(
+        part for part in (listed.stdout.strip(), listed.stderr.strip()) if part
+    )
+    if listed.returncode != 0:
+        report_parts.append(f"exit={listed.returncode}\n{list_output or '(no output)'}")
+        return False, _bounded_test_report(report_parts)
+    discovery_payload = _parse_playwright_json(listed.stdout)
+    if discovery_payload is None:
+        report_parts.append("Playwright JSON discovery report was not found.\n" + list_output)
+        return False, _bounded_test_report(report_parts)
+    try:
+        cases = _playwright_cases(discovery_payload)
+    except RuntimeError as exc:
+        report_parts.append(str(exc))
+        return False, _bounded_test_report(report_parts)
+    if not cases:
+        report_parts.append("Playwright discovery returned no test cases.")
+        return False, _bounded_test_report(report_parts)
+
     counts = {spec.test_file: 0 for spec in test_specs}
-    all_records_passed = True
-    for source_file, test_record in records:
-        normalized_source = source_file.replace("\\", "/")
+    all_cases_passed = True
+    reset_command = ["node", "src/database/prepare_e2e.js"]
+    run_env = os.environ.copy()
+    run_env["ARC_E2E_PREBUILT"] = "1"
+    for index, case in enumerate(cases, start=1):
+        normalized_source = case.source_file.replace("\\", "/")
         for spec in test_specs:
-            if any(
-                normalized_source.endswith(path)
-                for path in _playwright_report_paths(spec)
-            ):
+            if any(normalized_source.endswith(path) for path in _playwright_report_paths(spec)):
                 counts[spec.test_file] += 1
                 break
-        results = [item for item in test_record.get("results", []) if isinstance(item, dict)]
-        final_status = str(results[-1].get("status") or "") if results else ""
-        expected_status = str(test_record.get("expectedStatus") or "passed")
-        if expected_status != "passed" or final_status != "passed":
-            all_records_passed = False
 
-    stats = payload.get("stats") if isinstance(payload.get("stats"), dict) else {}
-    no_skips_or_failures = all(int(stats.get(key) or 0) == 0 for key in ("skipped", "unexpected", "flaky"))
+        reset, reset_error = _run_captured(
+            reset_command,
+            cwd=backend_dir,
+            timeout_seconds=timeout_seconds,
+            env=os.environ.copy(),
+        )
+        case_label = f"case {index}/{len(cases)} {case.source_file}:{case.line} {case.title!r}"
+        if reset_error is not None or reset is None or reset.returncode != 0:
+            reset_output = reset_error or "\n".join(
+                part for part in (reset.stdout.strip(), reset.stderr.strip()) if part
+            )
+            report_parts.append(
+                f"{case_label}\n$ {shlex.join(reset_command)}\n"
+                f"exit={reset.returncode if reset else 'n/a'}\n{reset_output or '(no output)'}"
+            )
+            all_cases_passed = False
+            continue
+
+        case_target = f"{case.source_file}:{case.line}"
+        case_command = [
+            *_playwright_cli(),
+            "--config=playwright.config.js",
+            "--reporter=json",
+            case_target,
+        ]
+        completed, case_error = _run_captured(
+            case_command,
+            cwd=backend_dir,
+            timeout_seconds=timeout_seconds,
+            env=run_env,
+        )
+        if case_error is not None or completed is None:
+            report_parts.append(f"{case_label}\n$ {shlex.join(case_command)}\n{case_error}")
+            all_cases_passed = False
+            continue
+        combined_output = "\n".join(
+            part for part in (completed.stdout.strip(), completed.stderr.strip()) if part
+        )
+        payload = _parse_playwright_json(completed.stdout)
+        records = _playwright_test_records(payload) if payload is not None else []
+        record_passed = bool(records) and not (payload or {}).get("errors")
+        for _, test_record in records:
+            results = [item for item in test_record.get("results", []) if isinstance(item, dict)]
+            final_status = str(results[-1].get("status") or "") if results else ""
+            expected_status = str(test_record.get("expectedStatus") or "passed")
+            if expected_status != "passed" or final_status != "passed":
+                record_passed = False
+        stats = payload.get("stats") if payload and isinstance(payload.get("stats"), dict) else {}
+        if any(int(stats.get(key) or 0) for key in ("skipped", "unexpected", "flaky")):
+            record_passed = False
+        case_passed = completed.returncode == 0 and record_passed
+        all_cases_passed = all_cases_passed and case_passed
+        report_parts.append(
+            f"{case_label}\n$ {shlex.join(case_command)}\nexit={completed.returncode}; "
+            f"records={len(records)}; stats={stats}; passed={case_passed}\n"
+            f"{combined_output[-3000:] if not case_passed else '(output omitted: passed)'}"
+        )
+
     each_file_ran = all(count >= 1 for count in counts.values())
-    passed = (
-        completed.returncode == 0
-        and bool(records)
-        and each_file_ran
-        and all_records_passed
-        and no_skips_or_failures
-        and not payload.get("errors")
+    passed = all_cases_passed and each_file_ran
+    report_parts.append(
+        f"Isolated Playwright cases={len(cases)}, per_file={counts}, all_passed={passed}"
     )
-    summary = (
-        f"Playwright cases={len(records)}, per_file={counts}, stats={stats}, "
-        f"all_passed={passed}"
-    )
-    report = (
-        f"$ {_playwright_command_text(test_specs)}\nexit={completed.returncode}\n"
-        f"{summary}\n{combined_output or '(no output)'}"
-    )
-    return passed, report[-12000:]
+    return passed, _bounded_test_report(report_parts)
 
 
 def _repair_prompt(test_report: str, test_specs: list[ScenarioTestSpec]) -> str:
@@ -1049,12 +1363,33 @@ def _repair_prompt(test_report: str, test_specs: list[ScenarioTestSpec]) -> str:
         The runner independently executed the scenario tests and they did not all pass.
 
         ```text
-        {test_report}
+        {test_report[-16000:]}
         ```
 
         Diagnose and fix product implementation only. The protected tests are: {protected}
         Do not edit the tests and do not commit. Run every scenario test again and leave the
         corrected implementation uncommitted for another runner verification.
+        """
+    ).strip()
+
+
+def _post_review_repair_prompt(test_report: str, test_specs: list[ScenarioTestSpec]) -> str:
+    protected = ", ".join(spec.test_file for spec in test_specs)
+    return textwrap.dedent(
+        f"""
+        An independent test-review agent has now assessed the current leaf tests after the first
+        three failed gates. It may have corrected tests that contradicted the requirement or seed
+        fixtures. This is your fourth and final implementation opportunity.
+
+        The runner's most recent failure report was:
+        ```text
+        {test_report[-16000:]}
+        ```
+
+        Re-read the current tests on disk and fix product implementation until every case passes.
+        The reviewed tests are protected: {protected}
+        Do not edit tests or test infrastructure and do not commit. Leave the corrected product
+        implementation uncommitted for the runner's final verification.
         """
     ).strip()
 
@@ -1191,6 +1526,7 @@ def implement_modules(
                 )
                 raise
             protected_hashes = _test_file_hashes(output_dir, test_specs)
+            protected_infrastructure = _protected_test_infrastructure_hashes(output_dir)
             print(
                 f"[codex] Test checkpoint for {module.node_id}: {test_checkpoint.get('head')}",
                 flush=True,
@@ -1210,8 +1546,11 @@ def implement_modules(
                 model=model,
                 developer_instructions=_implement_developer_instructions(skills_dir),
             )
-            max_attempts = max(1, int(os.environ.get("ARCBENCH_TEST_REPAIR_ATTEMPTS", "3")))
+            # The escalation policy is intentionally fixed: three implementation attempts,
+            # one independent test review, then one final implementation attempt.
+            max_attempts = 3
             test_report = ""
+            failure_reports: list[str] = []
             tests_passed = False
             for attempt in range(1, max_attempts + 1):
                 if attempt == 1:
@@ -1246,6 +1585,7 @@ def implement_modules(
                 _validate_scenario_tests(output_dir, module, test_specs)
                 if _test_file_hashes(output_dir, test_specs) != protected_hashes:
                     raise RuntimeError(f"Implementation agent modified protected tests for {module.node_id}")
+                _assert_protected_test_infrastructure(output_dir, protected_infrastructure)
 
                 _set_failure_context(
                     stage=f"scenario_test_gate_attempt_{attempt}",
@@ -1255,6 +1595,7 @@ def implement_modules(
                 tests_passed, test_report = _run_scenario_tests(output_dir, test_specs)
                 if tests_passed:
                     break
+                failure_reports.append(test_report)
                 _log_test_attempt_failure(
                     output_dir,
                     skills_dir,
@@ -1265,10 +1606,110 @@ def implement_modules(
                 )
 
             if not tests_passed:
-                raise RuntimeError(
-                    f"Scenario tests did not pass for {module.node_id} after {max_attempts} attempts:\n"
-                    f"{test_report}"
+                print(
+                    f"[codex] Reviewing tests for {module.node_id} after {max_attempts} failed "
+                    "implementation attempts",
+                    flush=True,
                 )
+                _set_failure_context(
+                    stage="test_review_session_start",
+                    node_id=module.node_id,
+                    phase="test",
+                )
+                review_allowed_files = {spec.test_file for spec in test_specs}
+                review_before = _workspace_hashes(output_dir)
+                review_thread = codex.thread_start(
+                    cwd=str(output_dir),
+                    sandbox=Sandbox.full_access,
+                    approval_mode=ApprovalMode.deny_all,
+                    model=model,
+                    developer_instructions=_test_review_developer_instructions(skills_dir),
+                )
+                _set_failure_context(
+                    stage="test_review_agent_run",
+                    node_id=module.node_id,
+                    phase="test",
+                )
+                review_result = review_thread.run(
+                    _test_review_prompt(
+                        module,
+                        completed_modules,
+                        _git_handoff(output_dir),
+                        test_specs,
+                        failure_reports,
+                    )
+                )
+                if getattr(review_result, "error", None) is not None:
+                    raise RuntimeError(
+                        f"Test-review agent failed on {module.node_id}: {review_result.error}"
+                    )
+                if _head(output_dir, skills_dir) != implementation_start_head:
+                    raise RuntimeError(f"Test-review agent committed changes for {module.node_id}")
+
+                _set_failure_context(
+                    stage="test_review_scope_validation",
+                    node_id=module.node_id,
+                    phase="test",
+                )
+                review_after = _workspace_hashes(output_dir)
+                _assert_review_scope(review_before, review_after, review_allowed_files)
+                _assert_protected_test_infrastructure(
+                    output_dir,
+                    protected_infrastructure,
+                    allowed_changes=review_allowed_files,
+                )
+                _validate_scenario_tests(output_dir, module, test_specs)
+                _validate_playwright_discovery(output_dir, test_specs)
+                protected_hashes = _test_file_hashes(output_dir, test_specs)
+                protected_infrastructure = _protected_test_infrastructure_hashes(output_dir)
+
+                final_attempt = max_attempts + 1
+                print(
+                    f"[codex] Final implementation attempt for {module.node_id} "
+                    f"({final_attempt}/{final_attempt}) after test review",
+                    flush=True,
+                )
+                _set_failure_context(
+                    stage=f"implementation_attempt_{final_attempt}_after_test_review",
+                    node_id=module.node_id,
+                    phase="implement",
+                )
+                result = implementation_thread.run(
+                    _post_review_repair_prompt(test_report, test_specs)
+                )
+                if getattr(result, "error", None) is not None:
+                    raise RuntimeError(
+                        f"Final implementation attempt failed on {module.node_id}: {result.error}"
+                    )
+                if _head(output_dir, skills_dir) != implementation_start_head:
+                    raise RuntimeError(
+                        f"Implementation agent committed {module.node_id} before the final test gate passed"
+                    )
+                _validate_scenario_tests(output_dir, module, test_specs)
+                if _test_file_hashes(output_dir, test_specs) != protected_hashes:
+                    raise RuntimeError(
+                        f"Implementation agent modified reviewed protected tests for {module.node_id}"
+                    )
+                _assert_protected_test_infrastructure(output_dir, protected_infrastructure)
+                _set_failure_context(
+                    stage=f"scenario_test_gate_attempt_{final_attempt}_after_test_review",
+                    node_id=module.node_id,
+                    phase="implement",
+                )
+                tests_passed, test_report = _run_scenario_tests(output_dir, test_specs)
+                if not tests_passed:
+                    _log_test_attempt_failure(
+                        output_dir,
+                        skills_dir,
+                        module,
+                        final_attempt,
+                        final_attempt,
+                        test_report,
+                    )
+                    raise RuntimeError(
+                        f"Scenario tests did not pass for {module.node_id} after test review and "
+                        f"{final_attempt} implementation attempts:\n{test_report}"
+                    )
 
             _emit_runtime_signal(
                 output_dir,
@@ -1290,6 +1731,7 @@ def implement_modules(
             _validate_scenario_tests(output_dir, module, test_specs)
             if _test_file_hashes(output_dir, test_specs) != protected_hashes:
                 raise RuntimeError(f"Protected tests changed during commit for {module.node_id}")
+            _assert_protected_test_infrastructure(output_dir, protected_infrastructure)
             _set_failure_context(
                 stage="post_commit_test_gate",
                 node_id=module.node_id,
