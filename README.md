@@ -28,12 +28,33 @@ clean/dirty status and five most recent commits, and the prompt explicitly requi
 inspect them before editing. The cumulative YAML context describes prior intent, while the current
 workspace and Git history provide the durable implementation handoff between sessions.
 
+Each leaf runs through a test-first gate. A dedicated test session receives the same leaf scope and
+must create exactly one Python `unittest` file for every scenario; each file may contain any number
+of test methods as long as it contains at least one. The runner assigns deterministic file names,
+rejects missing or extra scenario files, rejects
+parameterized/skipped tests, prevents the test agent from changing product files, and checkpoints
+the tests before implementation begins. Leaves without scenarios are rejected because their test
+gate would be undefined.
+
+The implementation then runs in a separate session. Scenario test files are hash-protected, and
+the agent is forbidden to commit while it implements or repairs failures. The runner independently
+executes every scenario file and verifies that at least one test ran and that all tests passed. It
+can return failures to the same implementation session for up to three attempts. Only after the
+gate passes does the runner authorize the implementation commit, then it reruns every scenario test
+and checks for a clean worktree.
+
+Failures are printed to standard error with node, phase, stage, and exception type. The runner also
+emits best-effort ARC runtime events (`test-failed`, `implement-failed`, or `run-failed`) and requests
+a log refresh. Failed test-gate attempts are logged even when a later repair succeeds. In particular,
+test-agent changes outside its allowed paths report the complete unexpected-file list before exit.
+Runtime-event failures are reported as log warnings and never replace the original error.
+
 The bundled `skills/` directory is copied to `.codex/skills/` in the output project. Codex is told
 where to find the skills and can use their scripts for runtime progress, traceability, and git
-checkpoints. The runner initializes a baseline repository when needed. Every completed leaf must
-end with one summarized checkpoint commit; if a compatible model omits that last action, the runner
-creates a deterministic fallback commit using the leaf ID and name and refuses to continue with a
-dirty worktree.
+checkpoints. The runner initializes a baseline repository when needed. Every completed leaf normally
+adds two summarized checkpoints—tests first, implementation second. If a compatible model omits a
+checkpoint action, the runner creates a deterministic fallback commit using the leaf ID and name,
+and it refuses to continue with a dirty worktree.
 
 ## Model Variables
 
@@ -42,6 +63,11 @@ The runner injects:
 - `OPENAI_API_KEY`
 - `OPENAI_BASE_URL`
 - `MODEL`
+
+Optional gate controls:
+
+- `ARCBENCH_TEST_REPAIR_ATTEMPTS` (default `3`)
+- `ARCBENCH_SCENARIO_TEST_TIMEOUT` seconds per scenario (default `120`)
 
 When `OPENAI_BASE_URL` is set, the agent registers that endpoint as a custom
 Responses API provider. This is important for compatible third-party endpoints
