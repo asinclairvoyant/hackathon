@@ -21,6 +21,7 @@ class RequirementModule:
     node_id: str
     name: str
     subtree: dict[str, Any]
+    ancestor_path: tuple[dict[str, Any], ...] = ()
 
 
 def parse_args() -> argparse.Namespace:
@@ -68,6 +69,13 @@ def copy_skills_to_output(skills_dir: Path, output_dir: Path) -> Path:
 
 
 def load_root_modules(requirements_dir: Path) -> list[RequirementModule]:
+    """Load every requirement leaf in depth-first source order.
+
+    The public function name is kept for compatibility with existing runners,
+    but a module now represents one leaf rather than one direct child of ROOT.
+    Each leaf also carries its ancestor metadata so the model retains the
+    business context that used to arrive as part of a whole subtree.
+    """
     requirements_path = requirements_dir / "requirements.yaml"
     if not requirements_path.is_file():
         raise FileNotFoundError(f"requirements.yaml not found: {requirements_path}")
@@ -78,23 +86,44 @@ def load_root_modules(requirements_dir: Path) -> list[RequirementModule]:
 
     children = [item for item in payload.get("children", []) if isinstance(item, dict)]
     if not children:
-        raise ValueError("ROOT must contain at least one child module")
+        raise ValueError("ROOT must contain at least one child requirement")
 
-    modules: list[RequirementModule] = []
-    for index, subtree in enumerate(children, start=1):
-        node_id = str(subtree.get("id") or subtree.get("req_id") or "").strip()
+    leaves: list[tuple[dict[str, Any], tuple[dict[str, Any], ...]]] = []
+
+    def without_children(node: dict[str, Any]) -> dict[str, Any]:
+        return {key: value for key, value in node.items() if key != "children"}
+
+    def walk(node: dict[str, Any], ancestors: tuple[dict[str, Any], ...]) -> None:
+        node_id = str(node.get("id") or node.get("req_id") or "").strip()
         if not node_id:
-            raise ValueError(f"ROOT child {index} has no id")
-        modules.append(
-            RequirementModule(
-                index=index,
-                total=len(children),
-                node_id=node_id,
-                name=str(subtree.get("name") or node_id).strip(),
-                subtree=subtree,
-            )
+            parent_id = str(ancestors[-1].get("id") or ancestors[-1].get("req_id") or "ROOT")
+            raise ValueError(f"Requirement child of {parent_id} has no id")
+
+        node_children = [item for item in node.get("children", []) if isinstance(item, dict)]
+        if not node_children:
+            leaves.append((node, ancestors))
+            return
+
+        next_ancestors = (*ancestors, without_children(node))
+        for child in node_children:
+            walk(child, next_ancestors)
+
+    root_context = (without_children(payload),)
+    for child in children:
+        walk(child, root_context)
+
+    total = len(leaves)
+    return [
+        RequirementModule(
+            index=index,
+            total=total,
+            node_id=str(leaf.get("id") or leaf.get("req_id")).strip(),
+            name=str(leaf.get("name") or leaf.get("id") or leaf.get("req_id")).strip(),
+            subtree=leaf,
+            ancestor_path=ancestors,
         )
-    return modules
+        for index, (leaf, ancestors) in enumerate(leaves, start=1)
+    ]
 
 
 def _codex_config(CodexConfig: Any) -> Any:
@@ -130,9 +159,10 @@ def _developer_instructions(skills_dir: Path) -> str:
         You implement an ARC-Bench application in the current working directory.
         The directory already contains an initialized starter application. Preserve existing work.
 
-        Each request supplies exactly one direct child subtree of ROOT. Implement that subtree,
-        including all of its descendants, in the current project. Do not ask for or read the
-        complete requirements.yaml. Make practical code changes and leave the application runnable.
+        Each request supplies exactly one leaf requirement plus its ancestor path from ROOT.
+        Implement only that leaf while honoring constraints inherited from its ancestors. Do not
+        ask for or read the complete requirements.yaml. Preserve work completed for earlier leaves,
+        make practical code changes, and leave the application runnable.
 
         ARC-Bench skills are available in {skills_dir}:
         - Read arcbench-runtime-signals/SKILL.md to report module progress when useful.
@@ -153,13 +183,18 @@ def _module_prompt(
     completed = ", ".join(completed_ids) if completed_ids else "none"
     return textwrap.dedent(
         f"""
-        Implement ROOT module {module.index}/{module.total}: {module.node_id} - {module.name}
+        Implement requirement leaf {module.index}/{module.total}: {module.node_id} - {module.name}
 
         Requirement source directory: {requirements_dir}
-        Previously completed ROOT modules: {completed}
+        Previously completed requirement leaves: {completed}
         Skills directory: {skills_dir}
 
-        Implement this complete subtree in the current target directory:
+        Ancestor path and inherited context (ROOT to immediate parent):
+        ```json
+        {json.dumps(module.ancestor_path, ensure_ascii=False, indent=2)}
+        ```
+
+        Implement this leaf requirement in the current target directory:
         ```json
         {json.dumps(module.subtree, ensure_ascii=False, indent=2)}
         ```
@@ -177,7 +212,6 @@ def implement_modules(
 ) -> None:
     model = os.environ.get("MODEL", "").strip() or None
     api_key = os.environ.get("OPENAI_API_KEY", "").strip()
-    base_url = os.environ.get("OPENAI_BASE_URL", "").strip()
     completed_ids: list[str] = []
 
     with Codex(config=_codex_config(CodexConfig)) as codex:
@@ -191,7 +225,7 @@ def implement_modules(
             developer_instructions=_developer_instructions(skills_dir),
         )
         for module in modules:
-            print(f"[codex] Implementing {module.index}/{module.total}: {module.node_id}", flush=True)
+            print(f"[codex] Implementing leaf {module.index}/{module.total}: {module.node_id}", flush=True)
             result = thread.run(_module_prompt(module, requirements_dir, completed_ids, skills_dir))
             if getattr(result, "error", None) is not None:
                 raise RuntimeError(f"Codex failed on {module.node_id}: {result.error}")

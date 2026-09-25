@@ -1,7 +1,7 @@
 # ARC-Bench Agent Starter
 
-This reference agent initializes a starter application, then asks Codex to implement one direct
-child subtree of `ROOT` at a time.
+This reference agent initializes a starter application, then asks Codex to implement one leaf
+requirement at a time.
 
 ## What to Edit
 
@@ -19,8 +19,10 @@ python3 main.py /path/to/requirements --output-dir /path/to/output --type web
 The input directory must contain `requirements.yaml` with `id: ROOT`. ARC-Bench prepares the
 authoritative task application in `--output-dir` before invoking the agent (including the selected
 evolution baseline). When running standalone, the agent can also copy a local `template/` directory
-if one is present. It then sends each direct ROOT-child subtree to Codex in sequence. Codex modifies
-the same output directory for every module.
+if one is present. It walks the requirement tree depth-first and sends every node without child
+requirements to Codex in sequence. Each request contains one leaf plus its ancestor path, so parent
+constraints remain available without sending sibling subtrees. Codex modifies the same output
+directory for every leaf.
 
 The bundled `skills/` directory is copied to `.codex/skills/` in the output project. Codex is told
 where to find the skills and can use their scripts for runtime progress, traceability, and git
