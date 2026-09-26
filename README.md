@@ -106,6 +106,21 @@ The runner injects:
 Optional gate controls:
 
 - `ARCBENCH_SCENARIO_TEST_TIMEOUT` seconds per build/discovery/reset/test-case subprocess (default `120`)
+- `ARCBENCH_MODEL_TRANSPORT_RETRIES` additional same-thread recovery turns after transient
+  provider connection failures (default `2`, range `0`–`10`; `0` disables recovery)
+
+When a provider turn fails with a connection reset, stream interruption or a supported
+temporary HTTP failure, the worker waits with exponential backoff and jitter, then continues
+the existing thread and private workspace. It instructs the model to inspect completed work
+and preserve the original role, test protection and commit restrictions, instead of replaying
+the original task. Authentication, quota, context-length and invalid-parameter failures are
+not retried. Persistent failures still stop the run after the recovery limit. These transport
+recoveries are separate from the implementation repair/test-review policy.
+
+The trusted runner synchronizes lockfiles whose root dependency records differ from
+`package.json`, then installs the matching dependency tree. Existing `node_modules` without
+an install stamp must pass `npm ls`; an interrupted installation cannot be accepted merely
+because its directory exists. The bundled frontend lockfile includes all declared test tools.
 
 The repair policy is fixed at three implementation attempts, one test-review and one final attempt.
 Agent SDK duration and token usage are emitted as `[codex][agent-metrics]` logs.
@@ -117,3 +132,43 @@ compaction instead of assuming the endpoint implements OpenAI's remote
 `/responses/compact` contract exactly.
 
 See `examples/model_calling.py` for Chat Completions and Responses examples.
+
+## Version Benchmark
+
+`scripts/benchmark_versions.py` compares the committed v3.3 (`261bedf`) and v3.6
+(`0a50fcf`) runners in the same Docker image. Each version runs once, sequentially,
+from its original starter template with a shared validated dependency baseline.
+Before any model calls, a preflight synchronizes the starter lockfiles, verifies
+clean dependency installation for both projects, and builds the frontend. Both
+versions receive the same corrected lockfiles; their hashes and preflight logs
+are recorded under the run's `baseline/` directory. The requirement tree is preserved; only the
+dependency-ordered leaf prefix is executed, with its leaf count adjusted so the
+final regression gate runs on leaf 10. Benchmark copies add metrics logging without
+changing task prompts, model settings, implementation repair policies, isolation, or test gates.
+Both test copies also receive the same bounded transport recovery used by the current runner,
+with its source hash and retry limit recorded. This compares the version-specific orchestration
+after fixing the shared dependency and connection-recovery issues.
+The preflight uses explicit npm command-line registry options because the runner image's
+uppercase `NPM_CONFIG_REGISTRY` can override a lowercase environment override. Its default
+is the official npm registry; `ARCBENCH_BENCHMARK_NPM_REGISTRY` selects another registry.
+
+```bash
+python3 scripts/benchmark_versions.py prepare \
+  --output benchmarks/runs/spreadsheet-10 \
+  --requirements /path/to/spreadsheet-requirements \
+  --env-file /path/to/model.env \
+  --local-submit /path/to/hackathon-local-simulation/local_submit.py \
+  --leaves 10
+python3 scripts/benchmark_versions.py run --output benchmarks/runs/spreadsheet-10
+python3 scripts/benchmark_versions.py report --output benchmarks/runs/spreadsheet-10
+```
+
+The image must already contain the Python SDK, ARC runtime, Node, npm, and browser
+tooling. Its immutable image ID, installed SDK version, model name, commit hashes,
+and requirement hash are recorded. Raw logs and generated projects stay under the
+ignored `benchmarks/runs/` directory. `comparison.md` and `comparison.json` report
+completed leaves, end-to-end time, per-role model time, and token usage. SDK totals
+are counted once per persistent thread; subsequent turns contribute only their
+increments. Concurrent model durations in v3.6 are reported separately from wall
+time. Meter usage is an auxiliary account-wide delta and may include other calls
+using the same key. Failed runs retain their completed-leaf count and failure reason.

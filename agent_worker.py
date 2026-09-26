@@ -9,6 +9,7 @@ from pathlib import Path
 
 from openai_codex import ApprovalMode, Codex, CodexConfig, Sandbox
 from agent_isolation import enforce_landlock
+from agent_transport import run_with_transport_recovery
 from main import _codex_config
 
 
@@ -46,7 +47,7 @@ def worker() -> None:
             request = json.loads(line)
             if request["action"] == "close":
                 return
-            result = thread.run(request["prompt"])
+            result = run_with_transport_recovery(thread, request["prompt"])
             usage = result.usage.total.model_dump(by_alias=True) if getattr(result, "usage", None) else None
             print(json.dumps({"error": str(result.error) if result.error else None,
                 "final_response": result.final_response, "duration_ms": result.duration_ms,

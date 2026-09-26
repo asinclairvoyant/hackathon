@@ -23,6 +23,110 @@ def leaf(node_id: str, dependencies: list[str] | None = None, index: int = 1, to
     return main.RequirementModule(index, total, node_id, node_id, node)
 
 
+class DependencySetupTests(unittest.TestCase):
+    def setup_project(self, directory):
+        root = Path(directory)
+        for name in ('backend', 'frontend'):
+            project = root / name
+            project.mkdir()
+            (project / 'node_modules').mkdir()
+            manifest = {'name': name, 'dependencies': {'runtime': '^1.0.0'},
+                        'devDependencies': {'vitest': '^4.0.16'}}
+            (project / 'package.json').write_text(json.dumps(manifest))
+            (project / 'package-lock.json').write_text(json.dumps({'lockfileVersion': 3,
+                'packages': {'': manifest}}))
+        return root
+
+    def test_stale_lock_is_repaired_and_existing_modules_are_reinstalled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.setup_project(directory)
+            project = root / 'frontend'
+            lock = project / 'package-lock.json'
+            lock.write_text(json.dumps({'lockfileVersion': 3, 'packages': {'': {
+                'dependencies': {'runtime': '^1.0.0'}}}}))
+            self.assertFalse(main._lockfile_matches_manifest(project / 'package.json', lock))
+            calls = []
+
+            def npm(command, *, cwd, **kwargs):
+                if command[1] == 'ls':
+                    return subprocess.CompletedProcess(command, 0, '', ''), None
+                calls.append(command)
+                if '--package-lock-only' in command:
+                    lock.write_text(json.dumps({'lockfileVersion': 3,
+                        'packages': {'': json.loads((project / 'package.json').read_text())}}))
+                return subprocess.CompletedProcess(command, 0, '', ''), None
+
+            with patch.object(main, '_run_captured', side_effect=npm):
+                changed_locks = main._ensure_dependencies(root)
+            self.assertEqual(changed_locks, {'frontend/package-lock.json'})
+            self.assertEqual(calls[0][:3], ['npm', 'install', '--package-lock-only'])
+            self.assertEqual(calls[1], ['npm', 'ci'])
+            self.assertTrue(main._lockfile_matches_manifest(project / 'package.json', lock))
+            self.assertTrue((project / 'node_modules/.arcbench-manifest-sha256').exists())
+            with patch.object(main, '_run_captured') as runner:
+                main._ensure_dependencies(root)
+                runner.assert_not_called()
+
+    def test_unsuccessful_lock_sync_does_not_install_or_write_stamp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.setup_project(directory)
+            project = root / 'backend'
+            (project / 'package-lock.json').write_text(json.dumps({'lockfileVersion': 3, 'packages': {}}))
+            failed = subprocess.CompletedProcess(['npm'], 1, '', 'download integrity failed')
+            with patch.object(main, '_run_captured', return_value=(failed, None)) as runner:
+                with self.assertRaisesRegex(RuntimeError, 'Lockfile synchronization failed'):
+                    main._ensure_dependencies(root)
+                self.assertEqual(runner.call_count, 1)
+            self.assertFalse((project / 'node_modules/.arcbench-manifest-sha256').exists())
+
+    def test_successful_command_must_actually_synchronize_the_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.setup_project(directory)
+            (root / 'backend/package-lock.json').write_text(json.dumps({'lockfileVersion': 3, 'packages': {}}))
+            result = subprocess.CompletedProcess(['npm'], 0, '', '')
+            with patch.object(main, '_run_captured', return_value=(result, None)):
+                with self.assertRaisesRegex(RuntimeError, 'remains inconsistent'):
+                    main._ensure_dependencies(root)
+
+    def test_incomplete_existing_node_modules_are_not_blindly_trusted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.setup_project(directory)
+            calls = []
+
+            def npm(command, **kwargs):
+                calls.append(command)
+                code = 1 if command[1] == 'ls' else 0
+                return subprocess.CompletedProcess(command, code, '', 'missing package' if code else ''), None
+
+            with patch.object(main, '_run_captured', side_effect=npm):
+                main._ensure_dependencies(root)
+            self.assertEqual([command[1] for command in calls], ['ls', 'ci', 'ls', 'ci'])
+
+    def test_dependency_checkpoint_commits_only_repaired_locks_and_preserves_staged_product_work(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.setup_project(directory)
+
+            def git(*args):
+                return subprocess.run(['git', *args], cwd=root, check=True,
+                    capture_output=True, text=True).stdout.strip()
+
+            git('init', '-q')
+            git('config', 'user.name', 'Test')
+            git('config', 'user.email', 'test@localhost')
+            (root / 'app.js').write_text('baseline')
+            git('add', '-A')
+            git('commit', '-qm', 'baseline')
+            (root / 'app.js').write_text('pre-existing staged user work')
+            git('add', 'app.js')
+            lock = root / 'frontend/package-lock.json'
+            payload = json.loads(lock.read_text())
+            payload['packages']['']['devDependencies']['testing-tool'] = '^1.0.0'
+            lock.write_text(json.dumps(payload))
+            main._checkpoint_dependency_repairs(root, {'frontend/package-lock.json'})
+            self.assertEqual(git('diff', '--name-only', 'HEAD^', 'HEAD'), 'frontend/package-lock.json')
+            self.assertEqual(git('diff', '--cached', '--name-only'), 'app.js')
+
+
 class RequirementContextTests(unittest.TestCase):
     def test_inherited_folder_dependency_expands_all_nested_leaves(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -298,7 +402,7 @@ class WorkflowTests(unittest.TestCase):
                 def refresh(self):
                     events.append(("refresh", False))
 
-            with patch.object(main, "_prepare_checkpoint_repo"), patch.object(main, "_ensure_dependencies"), patch.object(main, "_ensure_playwright_browser"), \
+            with patch.object(main, "_prepare_checkpoint_repo"), patch.object(main, "_ensure_dependencies", return_value=set()), patch.object(main, "_ensure_playwright_browser"), \
                 patch.object(main, "_head", return_value="baseline"), patch.object(main, "_git_handoff", return_value="handoff"), \
                 patch.object(main, "prepare_agent_workspace", return_value=root), patch.object(main, "IsolatedAgent", Agent), \
                 patch.object(main, "_validate_playwright_discovery"), patch.object(main, "_assert_test_phase_scope"), \
@@ -432,7 +536,7 @@ class PipelinedWorkflowTests(unittest.TestCase):
                 events.append(("gate", module.node_id, count, passed))
                 return passed, "gate report"
 
-            with patch.object(main, "_prepare_checkpoint_repo"), patch.object(main, "_ensure_dependencies"), patch.object(main, "_ensure_playwright_browser"), \
+            with patch.object(main, "_prepare_checkpoint_repo"), patch.object(main, "_ensure_dependencies", return_value=set()), patch.object(main, "_ensure_playwright_browser"), \
                 patch.object(main, "_head", side_effect=lambda *args: head[0]), patch.object(main, "_git_handoff", side_effect=lambda *args: head[0]), \
                 patch.object(main, "prepare_agent_workspace", side_effect=prepare), patch.object(main, "IsolatedAgent", Agent), \
                 patch.object(main, "_validate_playwright_discovery"), patch.object(main, "_assert_test_phase_scope"), \

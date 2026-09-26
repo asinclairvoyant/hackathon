@@ -1554,26 +1554,84 @@ def _run_requirement_gates(
     return all_passed, _bounded_test_report(reports)
 
 
-def _ensure_dependencies(output_dir: Path) -> None:
+def _lockfile_matches_manifest(manifest: Path, lock: Path) -> bool:
+    """Compare npm's root manifest records, before trusting an install stamp."""
+    if not lock.is_file():
+        return False
+    declared = json.loads(manifest.read_text())
+    locked = json.loads(lock.read_text())
+    if locked.get("lockfileVersion", 1) < 2:
+        # npm validates old v1 lockfiles during ci; they have no root manifest.
+        return True
+    root = locked.get("packages", {}).get("")
+    return isinstance(root, dict) and all(
+        declared.get(kind, {}) == root.get(kind, {})
+        for kind in ("dependencies", "devDependencies", "optionalDependencies")
+    )
+
+
+def _ensure_dependencies(output_dir: Path) -> set[str]:
+    changed_locks: set[str] = set()
     for directory in ("backend", "frontend"):
         root = output_dir / directory
         lock = root / "package-lock.json"
         manifest = root / "package.json"
         if not manifest.is_file():
             raise RuntimeError(f"Required package manifest is missing: {manifest}")
+        original_lock = lock.read_bytes() if lock.is_file() else None
+        if lock.is_file() and not _lockfile_matches_manifest(manifest, lock):
+            print(f"[codex][dependencies] Synchronizing stale lockfile in {directory}", flush=True)
+            result, error = _run_captured(
+                ["npm", "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"],
+                cwd=root, timeout_seconds=300, env=os.environ.copy(),
+            )
+            if error or result is None or result.returncode != 0:
+                detail = error or (result.stdout + result.stderr if result is not None else "No subprocess result")
+                raise RuntimeError(f"Lockfile synchronization failed in {directory}: {detail}")
+            if not _lockfile_matches_manifest(manifest, lock):
+                raise RuntimeError(f"Lockfile remains inconsistent with package.json in {directory}")
+            synchronized_lock = True
+        else:
+            synchronized_lock = False
+        if lock.is_file() and lock.read_bytes() != original_lock:
+            changed_locks.add(f"{directory}/package-lock.json")
         key = hashlib.sha256(manifest.read_bytes() + (lock.read_bytes() if lock.is_file() else b"")).hexdigest()
         stamp = root / "node_modules" / ".arcbench-manifest-sha256"
         if stamp.is_file() and stamp.read_text().strip() == key:
             continue
-        # An assembled app with existing modules need not reinstall unchanged manifests.
-        if not stamp.exists() and (root / "node_modules").is_dir():
-            stamp.write_text(key)
-            continue
+        # Adopt an assembled app only after npm verifies its actual dependencies.
+        # A directory left by an interrupted install is not proof of readiness.
+        if not synchronized_lock and not stamp.exists() and (root / "node_modules").is_dir():
+            installed, install_error = _run_captured(
+                ["npm", "ls", "--depth=0", "--omit=optional"], cwd=root,
+                timeout_seconds=300, env=os.environ.copy(),
+            )
+            if install_error is None and installed is not None and installed.returncode == 0:
+                stamp.write_text(key)
+                continue
         command = ["npm", "ci"] if lock.is_file() else ["npm", "install"]
         result, error = _run_captured(command, cwd=root, timeout_seconds=300, env=os.environ.copy())
         if error or result.returncode != 0:
             raise RuntimeError(f"Dependency install failed in {directory}: {error or result.stdout + result.stderr}")
+        if lock.is_file() and lock.read_bytes() != original_lock:
+            changed_locks.add(f"{directory}/package-lock.json")
+            key = hashlib.sha256(manifest.read_bytes() + lock.read_bytes()).hexdigest()
         stamp.write_text(key)
+    return changed_locks
+
+
+def _checkpoint_dependency_repairs(output_dir: Path, changed_locks: set[str]) -> None:
+    """Keep trusted setup changes out of the subsequent test-agent checkpoint."""
+    if not changed_locks:
+        return
+    paths = sorted(changed_locks)
+    for command in (
+        ["git", "add", "--", *paths],
+        ["git", "commit", "--only", "-m", "deps: synchronize runner dependency locks", "--", *paths],
+    ):
+        completed = subprocess.run(command, cwd=output_dir, capture_output=True, text=True)
+        if completed.returncode != 0:
+            raise RuntimeError(f"Dependency checkpoint failed: {completed.stderr.strip() or completed.stdout.strip()}")
 
 
 def _ensure_playwright_browser(output_dir: Path) -> None:
@@ -1700,7 +1758,10 @@ def implement_modules(
     _prepare_checkpoint_repo(output_dir, skills_dir)
 
     _set_failure_context(stage="runner_dependency_setup")
-    _ensure_dependencies(output_dir)
+    changed_locks = _ensure_dependencies(output_dir)
+    _set_failure_context(stage="runner_dependency_checkpoint")
+    _checkpoint_dependency_repairs(output_dir, changed_locks)
+    _set_failure_context(stage="runner_browser_setup")
     _ensure_playwright_browser(output_dir)
     with ExitStack() as agents:
         pipeline = LeafTestPipeline(requirements_dir, output_dir, skills_dir, model)
