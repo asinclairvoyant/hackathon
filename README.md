@@ -69,9 +69,11 @@ so the runner silently assigns stable IDs such as `REQ-1-1-1-SCN-1`.
 
 The implementation runs in a separate persistent session. All scenario files and Playwright/DB
 test infrastructure are hash-protected. The runner calls the Playwright CLI directly, builds the
-frontend fresh and resets/seeds the database before each discovered test case. It parses JSON
-reports to reject missing, failed, flaky, or skipped cases. Dependencies and browser installation
-are managed by the trusted runner.
+frontend fresh, then runs each gate in one Playwright process with one worker. Temporary copies of
+the scenario files add a `beforeEach` hook that resets/seeds the database inside the running app
+process; the original scenario files are unchanged and the copies are removed after the gate. The
+runner parses JSON reports to reject missing, failed, flaky, or skipped cases. Dependencies and
+browser installation are managed by the trusted runner.
 
 Each implementation attempt must pass:
 
@@ -124,7 +126,8 @@ The runner injects:
 
 Optional gate controls:
 
-- `ARCBENCH_SCENARIO_TEST_TIMEOUT` seconds per build/discovery/reset/test-case subprocess (default `120`)
+- `ARCBENCH_SCENARIO_TEST_TIMEOUT` seconds for build, discovery, and app startup (default `120`);
+  the batched test process allows at least `60 + 45 × case count` seconds
 - `ARCBENCH_MODEL_TRANSPORT_RETRIES` additional same-thread recovery turns after transient
   provider connection failures (default `2`, range `0`–`10`; `0` disables recovery)
 

@@ -5,11 +5,15 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
+import time
+import urllib.request
 from contextlib import ExitStack
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -1225,8 +1229,8 @@ def _parse_playwright_json(output: str) -> dict[str, Any] | None:
     return None
 
 
-def _playwright_test_records(payload: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
-    records: list[tuple[str, dict[str, Any]]] = []
+def _playwright_test_records(payload: dict[str, Any]) -> list[tuple[str, str, dict[str, Any]]]:
+    records: list[tuple[str, str, dict[str, Any]]] = []
 
     def walk_suite(suite: dict[str, Any], inherited_file: str = "") -> None:
         suite_file = str(suite.get("file") or inherited_file)
@@ -1236,7 +1240,11 @@ def _playwright_test_records(payload: dict[str, Any]) -> list[tuple[str, dict[st
             spec_file = str(spec_record.get("file") or suite_file)
             for test_record in spec_record.get("tests", []):
                 if isinstance(test_record, dict):
-                    records.append((spec_file.replace("\\", "/"), test_record))
+                    records.append((
+                        spec_file.replace("\\", "/"),
+                        str(spec_record.get("title") or ""),
+                        test_record,
+                    ))
         for child in suite.get("suites", []):
             if isinstance(child, dict):
                 walk_suite(child, suite_file)
@@ -1376,82 +1384,161 @@ def _run_scenario_tests(
         report_parts.append("Playwright discovery returned no test cases.")
         return False, _bounded_test_report(report_parts)
 
-    counts = {spec.test_file: 0 for spec in test_specs}
-    all_cases_passed = True
-    reset_command = ["node", "src/database/prepare_e2e.js"]
+    expected_counts = {spec.test_file: 0 for spec in test_specs}
+    for case in cases:
+        normalized_source = case.source_file.replace("\\", "/")
+        matches = [
+            spec.test_file for spec in test_specs
+            if any(normalized_source.endswith(path) for path in _playwright_report_paths(spec))
+        ]
+        if len(matches) != 1:
+            report_parts.append(f"Could not map discovered case to exactly one file: {case}")
+            return False, _bounded_test_report(report_parts)
+        expected_counts[matches[0]] += 1
+
+    # Temporary copies live beside their original specs so relative imports keep
+    # working. The beforeEach hook changes only the test database, not the tests.
+    reset_hook = (
+        "require('@playwright/test').test.beforeEach(async () => {\n"
+        "  const response = await fetch(process.env.ARC_E2E_RESET_URL, {\n"
+        "    method: 'POST',\n"
+        "    headers: { 'x-arcbench-token': process.env.ARC_E2E_RESET_TOKEN },\n"
+        "  });\n"
+        "  if (!response.ok) throw new Error(`E2E database reset failed: "
+        "${response.status} ${await response.text()}`);\n"
+        "});\n"
+    ).encode("utf-8")
+    wrapper_paths: list[Path] = []
+    wrapper_to_source: dict[str, str] = {}
     run_env = os.environ.copy()
     run_env["ARC_E2E_PREBUILT"] = "1"
-    for index, case in enumerate(cases, start=1):
-        normalized_source = case.source_file.replace("\\", "/")
-        for spec in test_specs:
-            if any(normalized_source.endswith(path) for path in _playwright_report_paths(spec)):
-                counts[spec.test_file] += 1
-                break
+    run_env["ARC_E2E_RESET_TOKEN"] = secrets.token_urlsafe(32)
+    port = int(run_env.get("PORT", "3000"))
+    base_url = f"http://127.0.0.1:{port}"
+    run_env["PLAYWRIGHT_BASE_URL"] = base_url
+    run_env["ARC_E2E_RESET_URL"] = base_url + "/__arcbench_e2e__/reset"
+    server_command = ["node", str(Path(__file__).resolve().with_name("arcbench_e2e_server.js")), str(backend_dir)]
+    server: subprocess.Popen[str] | None = None
 
-        reset, reset_error = _run_captured(
-            reset_command,
-            cwd=backend_dir,
-            timeout_seconds=timeout_seconds,
-            env=os.environ.copy(),
-        )
-        case_label = f"case {index}/{len(cases)} {case.source_file}:{case.line} {case.title!r}"
-        if reset_error is not None or reset is None or reset.returncode != 0:
-            reset_output = reset_error or "\n".join(
-                part for part in (reset.stdout.strip(), reset.stderr.strip()) if part
+    try:
+        wrapper_id = secrets.token_hex(8)
+        for spec in test_specs:
+            source = output_dir / spec.test_file
+            wrapper = source.with_name(f"arcbench_batch_{wrapper_id}_{source.name}")
+            wrapper.write_bytes(reset_hook + source.read_bytes())
+            wrapper_paths.append(wrapper)
+            wrapper_to_source[wrapper.relative_to(backend_dir / "test-e2e").as_posix()] = spec.test_file
+
+        with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as server_log:
+            server = subprocess.Popen(
+                server_command,
+                cwd=str(backend_dir),
+                env=run_env,
+                stdout=server_log,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            health_url = base_url + "/__arcbench_e2e__/health"
+            deadline = time.monotonic() + timeout_seconds
+            ready = False
+            while time.monotonic() < deadline and server.poll() is None:
+                request = urllib.request.Request(
+                    health_url, headers={"x-arcbench-token": run_env["ARC_E2E_RESET_TOKEN"]}
+                )
+                try:
+                    with urllib.request.urlopen(request, timeout=1) as response:
+                        ready = response.status == 200 and json.load(response).get("arcbench_e2e") is True
+                except (OSError, ValueError):
+                    pass
+                if ready:
+                    break
+                time.sleep(0.1)
+            if not ready:
+                server_log.seek(0)
+                report_parts.append(
+                    f"E2E server did not start (exit={server.poll()}):\n{server_log.read()[-3000:]}"
+                )
+                return False, _bounded_test_report(report_parts)
+
+            command = [
+                *_playwright_cli(),
+                "--config=playwright.config.js",
+                "--reporter=json",
+                "--workers=1",
+                *(wrapper.relative_to(backend_dir).as_posix() for wrapper in wrapper_paths),
+            ]
+            completed, run_error = _run_captured(
+                command,
+                cwd=backend_dir,
+                timeout_seconds=max(timeout_seconds, 60 + 45 * len(cases)),
+                env=run_env,
+            )
+            report_parts.append(f"$ cd backend && {shlex.join(command)}")
+            if run_error is not None or completed is None:
+                report_parts.append(run_error or "Playwright did not return a result")
+                server_log.flush()
+                server_log.seek(0)
+                report_parts.append(f"E2E server output:\n{server_log.read()[-3000:]}")
+                return False, _bounded_test_report(report_parts)
+
+            payload = _parse_playwright_json(completed.stdout)
+            records = _playwright_test_records(payload) if payload is not None else []
+            observed_counts = {spec.test_file: 0 for spec in test_specs}
+            records_passed = bool(records) and not (payload or {}).get("errors")
+            for source_file, title, test_record in records:
+                source_file = source_file.replace("\\", "/")
+                matches = [
+                    original for wrapper, original in wrapper_to_source.items()
+                    if source_file.endswith(wrapper)
+                ]
+                if len(matches) != 1:
+                    records_passed = False
+                    report_parts.append(f"Unexpected Playwright result file: {source_file}")
+                else:
+                    observed_counts[matches[0]] += 1
+                results = [item for item in test_record.get("results", []) if isinstance(item, dict)]
+                final_status = str(results[-1].get("status") or "") if results else ""
+                expected_status = str(test_record.get("expectedStatus") or "passed")
+                if expected_status != "passed" or final_status != "passed":
+                    records_passed = False
+                report_parts.append(
+                    f"case {source_file} {title!r}: {final_status or 'missing'}"
+                )
+
+            stats = payload.get("stats") if payload and isinstance(payload.get("stats"), dict) else {}
+            if any(int(stats.get(key) or 0) for key in ("skipped", "unexpected", "flaky")):
+                records_passed = False
+            passed = (
+                completed.returncode == 0
+                and records_passed
+                and observed_counts == expected_counts
+                and len(records) == len(cases)
             )
             report_parts.append(
-                f"{case_label}\n$ {shlex.join(reset_command)}\n"
-                f"exit={reset.returncode if reset else 'n/a'}\n{reset_output or '(no output)'}"
+                f"Isolated Playwright cases={len(cases)}, per_file={observed_counts}, "
+                f"stats={stats}, all_passed={passed}"
             )
-            all_cases_passed = False
-            continue
-
-        case_target = f"{case.source_file}:{case.line}"
-        case_command = [
-            *_playwright_cli(),
-            "--config=playwright.config.js",
-            "--reporter=json",
-            case_target,
-        ]
-        completed, case_error = _run_captured(
-            case_command,
-            cwd=backend_dir,
-            timeout_seconds=timeout_seconds,
-            env=run_env,
-        )
-        if case_error is not None or completed is None:
-            report_parts.append(f"{case_label}\n$ {shlex.join(case_command)}\n{case_error}")
-            all_cases_passed = False
-            continue
-        combined_output = "\n".join(
-            part for part in (completed.stdout.strip(), completed.stderr.strip()) if part
-        )
-        payload = _parse_playwright_json(completed.stdout)
-        records = _playwright_test_records(payload) if payload is not None else []
-        record_passed = bool(records) and not (payload or {}).get("errors")
-        for _, test_record in records:
-            results = [item for item in test_record.get("results", []) if isinstance(item, dict)]
-            final_status = str(results[-1].get("status") or "") if results else ""
-            expected_status = str(test_record.get("expectedStatus") or "passed")
-            if expected_status != "passed" or final_status != "passed":
-                record_passed = False
-        stats = payload.get("stats") if payload and isinstance(payload.get("stats"), dict) else {}
-        if any(int(stats.get(key) or 0) for key in ("skipped", "unexpected", "flaky")):
-            record_passed = False
-        case_passed = completed.returncode == 0 and record_passed
-        all_cases_passed = all_cases_passed and case_passed
-        report_parts.append(
-            f"{case_label}\n$ {shlex.join(case_command)}\nexit={completed.returncode}; "
-            f"records={len(records)}; stats={stats}; passed={case_passed}\n"
-            f"{combined_output[-3000:] if not case_passed else '(output omitted: passed)'}"
-        )
-
-    each_file_ran = all(count >= 1 for count in counts.values())
-    passed = all_cases_passed and each_file_ran
-    report_parts.append(
-        f"Isolated Playwright cases={len(cases)}, per_file={counts}, all_passed={passed}"
-    )
-    return passed, _bounded_test_report(report_parts)
+            if not passed:
+                report_parts.append("\n".join(
+                    part for part in (completed.stdout[-8000:], completed.stderr[-2000:]) if part
+                ))
+                server_log.flush()
+                server_log.seek(0)
+                report_parts.append(f"E2E server output:\n{server_log.read()[-3000:]}")
+            return passed, _bounded_test_report(report_parts)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        report_parts.append(f"E2E batch runner failed: {exc}")
+        return False, _bounded_test_report(report_parts)
+    finally:
+        if server is not None and server.poll() is None:
+            server.terminate()
+            try:
+                server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+        for wrapper in wrapper_paths:
+            wrapper.unlink(missing_ok=True)
 
 
 def _repair_prompt(test_report: str, test_specs: list[ScenarioTestSpec]) -> str:
