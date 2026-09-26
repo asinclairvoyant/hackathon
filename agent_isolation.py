@@ -147,6 +147,20 @@ def _link_dependency_packages(source: Path, target: Path) -> None:
             shutil.copy2(child, destination)
 
 
+def _copy_test_tooling(source: Path, target: Path) -> None:
+    """Freeze only Playwright tooling; a concurrent npm ci must not invalidate tests."""
+    for package in ("@playwright/test", "playwright", "playwright-core"):
+        installed = (source / package).resolve(strict=True)
+        # Installed package contents are expected to be plain files, not links into product code.
+        if any(path.is_symlink() for path in installed.rglob("*")):
+            raise RuntimeError(f"Test tooling package contains a symlink: {package}")
+        shutil.copytree(installed, target / package)
+    executables = target / ".bin"
+    executables.mkdir()
+    (executables / "playwright").symlink_to("../playwright/cli.js")
+    (executables / "playwright-test").symlink_to("../@playwright/test/cli.js")
+
+
 def prepare_agent_workspace(
     output_dir: Path,
     requirements_dir: Path,
@@ -186,7 +200,10 @@ def prepare_agent_workspace(
         source = output_dir / relative
         if source.is_dir():
             target = workspace / relative
-            _link_dependency_packages(source, target)
+            if role == "test":
+                _copy_test_tooling(source, target)
+            else:
+                _link_dependency_packages(source, target)
     _initialize_sanitized_git(workspace, output_dir)
     return workspace
 
@@ -208,12 +225,13 @@ class IsolatedAgent:
         self.closed = False
         self.commit_message: str | None = None
         self.baseline = self._snapshot()
+        self.pending_snapshot: dict[str, str] | None = None
         self.process = subprocess.Popen(
             [sys.executable, "-u", str(Path(__file__).with_name("agent_worker.py"))],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, text=True,
             cwd=workspace, start_new_session=True,
         )
-        dependency_roots = [str((output_dir / path).resolve()) for path in ("backend/node_modules", "frontend/node_modules") if (output_dir / path).is_dir() and (role != "test" or path.startswith("backend"))]
+        dependency_roots = [str((output_dir / path).resolve()) for path in ("backend/node_modules", "frontend/node_modules") if (output_dir / path).is_dir() and role != "test"]
         browser_cache = Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or str(Path.home() / ".cache/ms-playwright"))
         if role != "test" and browser_cache.is_dir():
             dependency_roots.append(str(browser_cache.resolve()))
@@ -248,7 +266,9 @@ class IsolatedAgent:
             raise RuntimeError(f"Isolated {self.role} worker failed: {result['worker_error']}")
         return SimpleNamespace(**result)
 
-    def run(self, prompt: str) -> SimpleNamespace:
+    def run(self, prompt: str, *, sync: bool = True) -> SimpleNamespace:
+        if self.pending_snapshot is not None:
+            raise RuntimeError("Agent has unpromoted changes from an earlier turn")
         old_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.workspace, text=True, capture_output=True, check=True).stdout.strip()
         result = self._request({"action": "run", "prompt": prompt})
         print(f"[codex][agent-metrics] role={self.role} duration_ms={getattr(result, 'duration_ms', None)} "
@@ -262,12 +282,29 @@ class IsolatedAgent:
                 raise RuntimeError(f"{self.role} agent must create exactly one commit, got {count}")
             self.commit_message = subprocess.run(["git", "log", "-1", "--format=%s"], cwd=self.workspace, text=True, capture_output=True, check=True).stdout.strip()
         current = self._snapshot()
+        self._changed_files(current)
+        self.pending_snapshot = current
+        if sync:
+            self.sync_changes()
+        return result
+
+    def _changed_files(self, current: dict[str, str]) -> set[str]:
         changed = {path for path in self.baseline.keys() | current.keys() if self.baseline.get(path) != current.get(path)}
         if self.role in {"test", "test-review"}:
             allowed = self.test_files
             unexpected = {path for path in changed if path not in allowed and not (self.role == "test" and (path.startswith(".arc/traceability/") or path == ".gitignore"))}
             if unexpected:
                 raise RuntimeError(f"{self.role} agent modified files outside its leaf scope: {sorted(unexpected)}")
+        return changed
+
+    def sync_changes(self) -> None:
+        """Promote a staged turn only when the runner reaches its topological slot."""
+        if self.pending_snapshot is None:
+            raise RuntimeError("Agent has no staged changes to promote")
+        current = self._snapshot()
+        if current != self.pending_snapshot:
+            raise RuntimeError(f"{self.role} workspace changed after its staged turn")
+        changed = self._changed_files(current)
         for relative in sorted(changed):
             if self.role == "test" and relative == ".gitignore":
                 continue
@@ -289,10 +326,12 @@ class IsolatedAgent:
             else:
                 _copy_file(source, target)
         self.baseline = current
-        return result
+        self.pending_snapshot = None
 
     def refresh(self) -> None:
         # Reviewer changes must become visible to the existing implementation session.
+        if self.pending_snapshot is not None:
+            raise RuntimeError("Cannot refresh an agent with unpromoted changes")
         for relative in sorted(git_files(self.output_dir)):
             source = self.output_dir / relative
             if source.is_file() and not _raw_requirement(source, self.requirements_dir):
@@ -300,6 +339,14 @@ class IsolatedAgent:
         ignore = self.workspace / ".gitignore"
         ignore.write_text((ignore.read_text() if ignore.exists() else "") + "\n.runtime/\n")
         self.baseline = self._snapshot()
+
+    def abort(self) -> None:
+        """Interrupt an outstanding request without racing its pipe reader/writer."""
+        try:
+            os.killpg(self.process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        self.process.wait(timeout=10)
 
     def close(self) -> None:
         if self.closed:

@@ -35,6 +35,23 @@ messages using sanitized trees; local hashes differ from the authoritative runne
 The runner imports permitted changes and records the real project commits. Linux with Landlock
 ABI >= 3 is required; unavailable isolation is a fatal setup error, never an unrestricted fallback.
 
+Test generation uses a one-leaf pipeline in this same stable topological order: while leaf N is
+being implemented (including repair/review and test gates), the test agent prepares leaf N+1 in
+its own restricted workspace. The first leaf's tests run before its implementation. Future test
+files, traceability changes and local test commits remain private until leaf N passes all required
+gates and its authoritative implementation checkpoint is complete. Only then does the runner await
+and promote leaf N+1's validated tests, checkpoint them, and start its implementation from the
+latest application state. The prefetched test agent's Git handoff is a preparation-time snapshot;
+it is explicitly told that prerequisites may still be under implementation. There is at most one
+upcoming test job, not speculative implementation or reordering of dependent leaves. A current
+implementation's retryable test failures leave prefetched tests staged throughout the existing
+three attempts, test review and final attempt. Only a terminal run failure cancels unfinished
+prefetch work; a prefetch failure logs its own leaf/phase and prevents
+that leaf's implementation. Pipeline preparation/readiness/wait/promotion/cancellation are logged
+as `[codex][pipeline]` events. Authoritative tests and Git checkpoints remain strictly ordered.
+Test workspaces copy only the installed Playwright tooling into private `node_modules`, so a
+concurrent implementation dependency reinstall cannot break their generation or discovery.
+
 Each leaf runs through a test-first gate. A dedicated test session receives the same leaf scope and
 must create exactly one JavaScript Playwright `.spec.js` file for every scenario; each file may
 contain any number of direct `test(...)` cases as long as it contains at least one. The runner

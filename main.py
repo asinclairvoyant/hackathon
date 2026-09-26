@@ -11,8 +11,10 @@ import subprocess
 import sys
 import textwrap
 from contextlib import ExitStack
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 from typing import Any
 from agent_isolation import IsolatedAgent, prepare_agent_workspace
 
@@ -1590,6 +1592,100 @@ def _ensure_playwright_browser(output_dir: Path) -> None:
         raise RuntimeError(f"Playwright browser installation failed: {error or result.stdout + result.stderr}")
 
 
+@dataclass(frozen=True)
+class PreparedLeafTests:
+    module: RequirementModule
+    specs: list[ScenarioTestSpec]
+    agent: IsolatedAgent
+    future: Future[None]
+
+
+class LeafTestPipeline:
+    """One-leaf lookahead; background work never writes the authoritative tree."""
+
+    def __init__(self, requirements_dir: Path, output_dir: Path, skills_dir: Path, model: str | None):
+        self.requirements_dir = requirements_dir
+        self.output_dir = output_dir
+        self.skills_dir = skills_dir
+        self.model = model
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="leaf-test")
+        self.pending: PreparedLeafTests | None = None
+        self.cancelled = Event()
+
+    def start(self, module: RequirementModule, completed_modules: list[RequirementModule]) -> None:
+        if self.pending is not None:
+            raise RuntimeError("Only one upcoming leaf may be prefetched")
+        stage = "scenario_test_mapping"
+        agent = None
+        try:
+            specs = _scenario_test_specs(module)
+            allowed = {spec.test_file for spec in specs}
+            stage = "test_prefetch_workspace"
+            # Capture tooling and Git handoff before the current implementation can edit them.
+            workspace = prepare_agent_workspace(self.output_dir, self.requirements_dir, "test", allowed)
+            skills = workspace / ".codex" / "skills"
+            prompt = _test_prompt(module, self.requirements_dir, list(completed_modules), skills,
+                                  _git_handoff(self.output_dir), specs)
+            prompt += ("\n\nThis is pipelined test preparation. The preceding leaf may still be "
+                       "under implementation; prerequisite YAML describes the required contract, "
+                       "not a claim that its implementation has already finished.")
+            stage = "test_agent_session_start"
+            agent = IsolatedAgent(workspace, self.output_dir, self.requirements_dir, "test", allowed,
+                                  self.model, _test_developer_instructions(skills))
+            print(f"[codex][pipeline] Preparing tests {module.index}/{module.total}: {module.node_id} "
+                  f"({len(specs)} scenarios; isolated, deferred promotion)", flush=True)
+            future = self.executor.submit(self._generate, module, specs, agent, prompt)
+            self.pending = PreparedLeafTests(module, specs, agent, future)
+        except Exception as error:
+            if agent is not None:
+                agent.close()
+            _log_failure(self.output_dir, self.skills_dir, error, stage=stage, node_id=module.node_id, phase="test")
+            raise
+
+    def _generate(self, module: RequirementModule, specs: list[ScenarioTestSpec], agent: IsolatedAgent, prompt: str) -> None:
+        stage = "test_agent_run"
+        try:
+            if self.cancelled.is_set():
+                return
+            result = agent.run(prompt, sync=False)
+            if getattr(result, "error", None) is not None:
+                raise RuntimeError(f"Test agent failed on {module.node_id}: {result.error}")
+            agent.close()
+            if self.cancelled.is_set():
+                return
+            stage = "prefetched_scenario_test_structure_validation"
+            _validate_scenario_tests(agent.workspace, module, specs)
+            stage = "prefetched_scenario_test_discovery"
+            _validate_playwright_discovery(agent.workspace, specs)
+            print(f"[codex][pipeline] Tests ready for {module.node_id}; awaiting promotion", flush=True)
+        except Exception as error:
+            if not self.cancelled.is_set():
+                _log_failure(self.output_dir, self.skills_dir, error, stage=stage, node_id=module.node_id, phase="test")
+            raise
+        finally:
+            agent.close()
+
+    def take(self, module: RequirementModule) -> PreparedLeafTests:
+        pending = self.pending
+        if pending is None or pending.module != module:
+            raise RuntimeError(f"No prefetched tests for next topological leaf {module.node_id}")
+        print(f"[codex][pipeline] Awaiting tests for {module.node_id}", flush=True)
+        pending.future.result()
+        self.pending = None
+        return pending
+
+    def close(self) -> None:
+        self.cancelled.set()
+        try:
+            if self.pending is not None and not self.pending.future.done():
+                print(f"[codex][pipeline] Cancelling unpromoted tests for {self.pending.module.node_id}", flush=True)
+                self.pending.agent.abort()
+        finally:
+            self.executor.shutdown(wait=True, cancel_futures=True)
+            if self.pending is not None:
+                self.pending.agent.close()
+
+
 def implement_modules(
     requirements_dir: Path,
     output_dir: Path,
@@ -1607,13 +1703,19 @@ def implement_modules(
     _ensure_dependencies(output_dir)
     _ensure_playwright_browser(output_dir)
     with ExitStack() as agents:
-        for module in modules:
+        pipeline = LeafTestPipeline(requirements_dir, output_dir, skills_dir, model)
+        agents.callback(pipeline.close)
+        if modules:
+            pipeline.start(modules[0], completed_modules)
+        # modules already uses the stable, dependency-aware topological execution order.
+        for position, module in enumerate(modules):
             _set_failure_context(
                 stage="scenario_test_mapping",
                 node_id=module.node_id,
                 phase="test",
             )
-            test_specs = _scenario_test_specs(module)
+            prepared = pipeline.take(module)
+            test_specs = prepared.specs
             print(
                 f"[codex] Testing leaf {module.index}/{module.total}: {module.node_id} "
                 f"({len(test_specs)} scenarios)",
@@ -1622,37 +1724,15 @@ def implement_modules(
             test_start_head = _head(output_dir, skills_dir)
             if test_start_head is None:
                 raise RuntimeError("Checkpoint repository has no baseline commit")
-            _set_failure_context(
-                stage="test_agent_session_start",
-                node_id=module.node_id,
-                phase="test",
-            )
             allowed_test_files = {spec.test_file for spec in test_specs}
-            test_workspace = prepare_agent_workspace(output_dir, requirements_dir, "test", allowed_test_files)
-            test_skills = test_workspace / ".codex" / "skills"
-            test_thread = IsolatedAgent(
-                test_workspace, output_dir, requirements_dir, "test", allowed_test_files,
-                model, _test_developer_instructions(test_skills),
-            )
-            agents.callback(test_thread.close)
+            test_thread = prepared.agent
             _set_failure_context(
-                stage="test_agent_run",
+                stage="test_prefetch_promotion",
                 node_id=module.node_id,
                 phase="test",
             )
-            result = test_thread.run(
-                _test_prompt(
-                    module,
-                    requirements_dir,
-                    completed_modules,
-                    test_skills,
-                    _git_handoff(output_dir),
-                    test_specs,
-                )
-            )
-            if getattr(result, "error", None) is not None:
-                raise RuntimeError(f"Test agent failed on {module.node_id}: {result.error}")
-            test_thread.close()
+            print(f"[codex][pipeline] Promoting tests for {module.node_id}", flush=True)
+            test_thread.sync_changes()
 
             _set_failure_context(
                 stage="scenario_test_structure_validation",
@@ -1721,6 +1801,8 @@ def implement_modules(
                 model, _implement_developer_instructions(implementation_skills),
             )
             agents.callback(implementation_thread.close)
+            if position + 1 < len(modules):
+                pipeline.start(modules[position + 1], completed_modules)
             # The escalation policy is intentionally fixed: three implementation attempts,
             # one independent test review, then one final implementation attempt.
             max_attempts = 3

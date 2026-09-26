@@ -5,14 +5,16 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import yaml
 import main
-from agent_isolation import prepare_agent_workspace, _merge_test_traceability
+from agent_isolation import IsolatedAgent, prepare_agent_workspace, _merge_test_traceability
 
 
 def leaf(node_id: str, dependencies: list[str] | None = None, index: int = 1, total: int = 4) -> main.RequirementModule:
@@ -104,6 +106,104 @@ class RegressionGateTests(unittest.TestCase):
 
 
 class KernelIsolationTests(unittest.TestCase):
+    def test_abort_unblocks_outstanding_worker_request(self):
+        agent = object.__new__(IsolatedAgent)
+        agent.role, agent.closed = "test", False
+        script = "import sys,time; sys.stdin.readline(); print('accepted',file=sys.stderr,flush=True); time.sleep(60)"
+        agent.process = subprocess.Popen([sys.executable, "-u", "-c", script], stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                         start_new_session=True)
+        try:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(agent._request, {"action": "run", "prompt": "local fake turn"})
+                self.assertEqual(agent.process.stderr.readline().strip(), "accepted")
+                self.assertFalse(future.done())
+                agent.abort()
+                with self.assertRaisesRegex(RuntimeError, "worker exited"):
+                    future.result(timeout=5)
+        finally:
+            agent.close()
+            agent.process.stderr.close()
+
+    def test_private_test_tooling_survives_authoritative_dependency_replacement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            agent, _ = self.staged_agent(directory)
+            installed = agent.output_dir / "backend" / "node_modules"
+            for package in ("@playwright/test", "playwright", "playwright-core"):
+                source = installed / package
+                source.mkdir(parents=True)
+                (source / "index.js").write_text("original tooling")
+            workspace = prepare_agent_workspace(agent.output_dir, agent.requirements_dir, "test", agent.test_files)
+            (installed / "playwright" / "index.js").write_text("replacement during npm ci")
+            self.assertEqual((workspace / "backend/node_modules/playwright/index.js").read_text(), "original tooling")
+            self.assertFalse((workspace / "backend/node_modules/playwright").is_symlink())
+
+    def staged_agent(self, directory):
+        original = Path(directory) / "original"
+        original.mkdir()
+        requirements = original / "requirements"
+        requirements.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=original, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=original, check=True)
+        subprocess.run(["git", "config", "user.email", "test@localhost"], cwd=original, check=True)
+        subprocess.run(["git", "commit", "--allow-empty", "-qm", "baseline"], cwd=original, check=True)
+        test_path = "backend/test-e2e/requirements/current/scenario.spec.js"
+        workspace = prepare_agent_workspace(original, requirements, "test", {test_path})
+        # No model calls: exercise the real synchronization code with a local fake worker turn.
+        agent = object.__new__(IsolatedAgent)
+        agent.workspace, agent.output_dir, agent.requirements_dir = workspace, original, requirements
+        agent.role, agent.test_files, agent.authorize_commit = "test", {test_path}, True
+        agent.commit_message, agent.pending_snapshot = None, None
+        agent.baseline = agent._snapshot()
+
+        def turn(payload):
+            target = workspace / test_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("test('scenario',()=>{});\n")
+            subprocess.run(["git", "add", "-A"], cwd=workspace, check=True)
+            subprocess.run(["git", "commit", "-qm", "tests CURRENT"], cwd=workspace, check=True)
+            return SimpleNamespace(error=None)
+
+        agent._request = turn
+        return agent, test_path
+
+    def test_prefetched_turn_does_not_import_or_commit_until_promoted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            agent, test_path = self.staged_agent(directory)
+            agent.run("generate", sync=False)
+            self.assertFalse((agent.output_dir / test_path).exists())
+            self.assertEqual(agent.commit_message, "tests CURRENT")
+            with self.assertRaisesRegex(RuntimeError, "unpromoted"):
+                agent.run("second turn")
+            agent.sync_changes()
+            self.assertEqual((agent.output_dir / test_path).read_text(), "test('scenario',()=>{});\n")
+            self.assertIsNone(agent.pending_snapshot)
+
+    def test_prefetch_detects_tampering_before_import(self):
+        with tempfile.TemporaryDirectory() as directory:
+            agent, test_path = self.staged_agent(directory)
+            agent.run("generate", sync=False)
+            (agent.workspace / test_path).write_text("tampered")
+            with self.assertRaisesRegex(RuntimeError, "changed after its staged turn"):
+                agent.sync_changes()
+            self.assertFalse((agent.output_dir / test_path).exists())
+
+    def test_prefetch_scope_violation_is_rejected_without_import(self):
+        with tempfile.TemporaryDirectory() as directory:
+            agent, test_path = self.staged_agent(directory)
+            original_turn = agent._request
+
+            def turn(payload):
+                result = original_turn(payload)
+                (agent.workspace / "unexpected.js").write_text("outside scope")
+                return result
+
+            agent._request = turn
+            with self.assertRaisesRegex(RuntimeError, "outside its leaf scope"):
+                agent.run("generate", sync=False)
+            self.assertFalse((agent.output_dir / test_path).exists())
+            self.assertFalse((agent.output_dir / "unexpected.js").exists())
+
     def test_test_traceability_merge_preserves_previous_leaf_records(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "incoming.json"
@@ -170,13 +270,14 @@ class WorkflowTests(unittest.TestCase):
 
             class Agent:
                 def __init__(self, workspace, output, requirements, role, test_files, model, instructions):
+                    self.workspace = workspace
                     self.role = role
                     self.output = output
                     self.test_files = test_files
                     self.authorize_commit = role == "test"
                     self.commit_message = None
 
-                def run(self, prompt):
+                def run(self, prompt, *, sync=True):
                     events.append((self.role, self.authorize_commit))
                     if self.role == "test":
                         for path in self.test_files:
@@ -186,6 +287,12 @@ class WorkflowTests(unittest.TestCase):
                     return SimpleNamespace(error=None)
 
                 def close(self):
+                    pass
+
+                def sync_changes(self):
+                    pass
+
+                def abort(self):
                     pass
 
                 def refresh(self):
@@ -221,6 +328,170 @@ class WorkflowTests(unittest.TestCase):
         self.assertIsNotNone(error)
         self.assertIn("4 implementation attempts", str(error))
         self.assertNotIn(("implement", True), events)
+
+
+class PipelinedWorkflowTests(unittest.TestCase):
+    def exercise(self, *, late_tests=False, implementation_error=False, test_error=False, gate_failures=0):
+        events = []
+        next_started, next_generated = threading.Event(), threading.Event()
+        implement_started, release_tests = threading.Event(), threading.Event()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output, requirements = root / "output", root / "requirements"
+            output.mkdir()
+            requirements.mkdir()
+            # Deliberately not topological in the YAML: execution must be A, B, C.
+            nodes = [leaf("C", ["B"]).subtree, leaf("B", ["A"]).subtree, leaf("A").subtree]
+            (requirements / "requirements.yaml").write_text(yaml.safe_dump({"id": "ROOT", "children": nodes}))
+            modules = main.load_root_modules(requirements)
+            head = ["baseline"]
+            counter = [0]
+            gate_counts = {}
+
+            def prepare(output, requirements, role, test_files):
+                counter[0] += 1
+                workspace = root / f"{role}-{counter[0]}"
+                workspace.mkdir()
+                return workspace
+
+            class Agent:
+                def __init__(self, workspace, output, requirements, role, test_files, model, instructions):
+                    self.workspace, self.output, self.role, self.test_files = workspace, output, role, test_files
+                    self.node = next(module.node_id for module in modules if {spec.test_file for spec in main._scenario_test_specs(module)} == test_files)
+                    self.authorize_commit, self.commit_message = role == "test", None
+
+                def run(self, prompt, *, sync=True):
+                    events.append(("run", self.role, self.node, self.authorize_commit))
+                    if self.role == "test":
+                        if self.node == "B":
+                            next_started.set()
+                            if not implement_started.wait(5):
+                                raise RuntimeError("Implementation did not overlap upcoming tests")
+                            if late_tests or implementation_error:
+                                if not release_tests.wait(5):
+                                    raise RuntimeError("Upcoming tests were never released/cancelled")
+                            if test_error:
+                                raise RuntimeError("upcoming test failure")
+                        for path in self.test_files:
+                            target = self.workspace / path
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            target.write_text("const {test}=require('@playwright/test'); test('scenario',()=>{});\n")
+                        self.commit_message = f"tests {self.node}"
+                        events.append(("generated", self.node))
+                        if self.node == "B":
+                            next_generated.set()
+                    elif self.node == "A" and not self.authorize_commit:
+                        implement_started.set()
+                        if not next_started.wait(5):
+                            raise RuntimeError("Next tests did not start during implementation")
+                        if implementation_error:
+                            raise RuntimeError("current implementation failure")
+                        if not late_tests and not test_error and not next_generated.wait(5):
+                            raise RuntimeError("Next tests did not complete during implementation")
+                    if self.role == "implement" and self.authorize_commit:
+                        self.commit_message = f"implement {self.node}"
+                    return SimpleNamespace(error=None)
+
+                def sync_changes(self):
+                    events.append(("promote", self.node, head[0]))
+                    for path in self.test_files:
+                        target = self.output / path
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes((self.workspace / path).read_bytes())
+
+                def close(self):
+                    pass
+
+                def abort(self):
+                    events.append(("abort", self.node))
+                    release_tests.set()
+
+                def refresh(self):
+                    events.append(("refresh", self.node))
+
+            def checkpoint(output_dir, skills_dir, action, **kwargs):
+                if action == "commit":
+                    message = kwargs["message"]
+                    # No future leaf's tests may contaminate this authoritative commit.
+                    current = message.split()[-1]
+                    position = [module.node_id for module in modules].index(current)
+                    for future in modules[position + 1:]:
+                        for spec in main._scenario_test_specs(future):
+                            if (output_dir / spec.test_file).exists():
+                                raise RuntimeError("Future tests contaminated the current commit")
+                    events.append(("checkpoint", message))
+                    head[0] = message
+                    if message == "implement A":
+                        release_tests.set()
+                return {"head": head[0], "status": "", "committed": True}
+
+            def gates(output_dir, module, *args):
+                count = gate_counts.get(module.node_id, 0) + 1
+                gate_counts[module.node_id] = count
+                passed = module.node_id != "A" or count > gate_failures
+                events.append(("gate", module.node_id, count, passed))
+                return passed, "gate report"
+
+            with patch.object(main, "_prepare_checkpoint_repo"), patch.object(main, "_ensure_dependencies"), patch.object(main, "_ensure_playwright_browser"), \
+                patch.object(main, "_head", side_effect=lambda *args: head[0]), patch.object(main, "_git_handoff", side_effect=lambda *args: head[0]), \
+                patch.object(main, "prepare_agent_workspace", side_effect=prepare), patch.object(main, "IsolatedAgent", Agent), \
+                patch.object(main, "_validate_playwright_discovery"), patch.object(main, "_assert_test_phase_scope"), \
+                patch.object(main, "_run_checkpoint", side_effect=checkpoint), patch.object(main, "_workspace_hashes", return_value={}), \
+                patch.object(main, "_working_product_changes", return_value={"app.js"}), patch.object(main, "_run_requirement_gates", side_effect=gates), \
+                patch.object(main, "_log_test_attempt_failure"), \
+                patch.object(main, "_log_failure") as failure_log, patch.object(main, "_emit_runtime_signal"):
+                error = None
+                try:
+                    main.implement_modules(requirements, output, modules, output / "skills")
+                except RuntimeError as caught:
+                    error = caught
+                return events, error, list(failure_log.call_args_list)
+
+    def test_topological_overlap_and_deferred_promotion_when_tests_finish_first(self):
+        events, error, _ = self.exercise()
+        self.assertIsNone(error)
+        self.assertEqual([event[2] for event in events if event[:2] == ("run", "implement") and not event[3]], ["A", "B", "C"])
+        self.assertLess(events.index(("generated", "B")), events.index(("checkpoint", "implement A")))
+        self.assertIn(("promote", "B", "implement A"), events)
+        self.assertEqual([event[1] for event in events if event[0] == "checkpoint"],
+                         ["tests A", "implement A", "tests B", "implement B", "tests C", "implement C"])
+
+    def test_next_implementation_waits_for_late_tests(self):
+        events, error, _ = self.exercise(late_tests=True)
+        self.assertIsNone(error)
+        self.assertLess(events.index(("checkpoint", "implement A")), events.index(("generated", "B")))
+        self.assertLess(events.index(("generated", "B")), events.index(("run", "implement", "B", False)))
+
+    def test_failed_implementation_cancels_upcoming_tests_without_promotion(self):
+        events, error, _ = self.exercise(implementation_error=True)
+        self.assertIn("current implementation failure", str(error))
+        self.assertIn(("abort", "B"), events)
+        self.assertNotIn(("checkpoint", "implement A"), events)
+        self.assertFalse(any(event[0] == "promote" and event[1] == "B" for event in events))
+
+    def test_failed_prefetch_is_logged_for_correct_node_and_blocks_next_implementation(self):
+        events, error, logs = self.exercise(test_error=True)
+        self.assertIn("upcoming test failure", str(error))
+        self.assertIn(("checkpoint", "implement A"), events)
+        self.assertNotIn(("run", "implement", "B", False), events)
+        self.assertTrue(any(call.kwargs.get("node_id") == "B" and call.kwargs.get("phase") == "test" for call in logs))
+
+    def test_prefetched_tests_wait_through_three_repairs_review_and_final_success(self):
+        events, error, _ = self.exercise(gate_failures=3)
+        self.assertIsNone(error)
+        self.assertLess(events.index(("generated", "B")), events.index(("gate", "A", 1, False)))
+        self.assertEqual(events.count(("run", "implement", "A", False)), 4)
+        self.assertIn(("run", "test-review", "A", False), events)
+        self.assertIn(("refresh", "A"), events)
+        self.assertIn(("promote", "B", "implement A"), events)
+        self.assertFalse(any(event[0] == "abort" for event in events))
+
+    def test_final_fourth_gate_failure_never_promotes_prefetched_tests(self):
+        events, error, _ = self.exercise(gate_failures=4)
+        self.assertIn("4 implementation attempts", str(error))
+        self.assertEqual(events.count(("run", "implement", "A", False)), 4)
+        self.assertNotIn(("run", "implement", "A", True), events)
+        self.assertFalse(any(event[0] == "promote" and event[1] == "B" for event in events))
 
 
 if __name__ == "__main__":
