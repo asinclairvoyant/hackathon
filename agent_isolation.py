@@ -1,0 +1,321 @@
+"""Private agent workspaces and an inherited Linux kernel filesystem allowlist.
+
+Never mount or share the runner's Git object database: it may contain requirements
+or application source which is not allowed for the receiving role.
+"""
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import json
+import os
+import signal
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+
+def enforce_landlock(workspace: Path, dependency_roots: list[Path]) -> None:
+    if sys.platform != "linux":
+        raise RuntimeError("Agent isolation requires Linux Landlock; refusing unrestricted execution")
+    libc = ctypes.CDLL(None, use_errno=True)
+    # Linux syscall numbers are identical on supported x86_64/aarch64 runners.
+    abi = libc.syscall(444, 0, 0, 1)
+    if abi < 3:
+        raise RuntimeError(f"Landlock ABI >= 3 is required (detected {abi}, errno={ctypes.get_errno()})")
+    read = (1 << 0) | (1 << 2) | (1 << 3)  # EXECUTE, READ_FILE, READ_DIR
+    handled = (1 << 15) - 1  # through TRUNCATE (ABI 3), includes REFER
+    if abi >= 5:
+        handled |= 1 << 15  # IOCTL_DEV
+
+    class Ruleset(ctypes.Structure):
+        _fields_ = [("handled_access_fs", ctypes.c_uint64)]
+
+    class PathRule(ctypes.Structure):
+        _pack_ = 1
+        _fields_ = [("allowed_access", ctypes.c_uint64), ("parent_fd", ctypes.c_int32)]
+
+    ruleset = libc.syscall(444, ctypes.byref(Ruleset(handled)), ctypes.sizeof(Ruleset), 0)
+    if ruleset < 0:
+        raise OSError(ctypes.get_errno(), "landlock_create_ruleset failed")
+
+    def grant(path: Path, permissions: int) -> None:
+        if not path.exists():
+            return
+        fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+        try:
+            allowed = permissions if path.is_dir() else permissions & ((1 << 0) | (1 << 1) | (1 << 2) | (1 << 14) | (1 << 15))
+            rule = PathRule(allowed, fd)
+            if libc.syscall(445, ruleset, 1, ctypes.byref(rule), 0) < 0:
+                raise OSError(ctypes.get_errno(), f"landlock_add_rule failed: {path}")
+        finally:
+            os.close(fd)
+
+    try:
+        for root in ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/ms-playwright"):
+            grant(Path(root), read)
+        grant(workspace, handled)
+        grant(Path("/dev"), handled)
+        # Chromium's child processes need their own dynamic /proc entries.
+        # Landlock's ptrace-domain restrictions prevent access to the unconfined
+        # runner's memory/fds; symlink targets still require their own file rule.
+        grant(Path("/proc"), (1 << 2) | (1 << 3))
+        grant(Path("/sys"), (1 << 2) | (1 << 3))
+        for root in dependency_roots:
+            grant(root, read)
+        if libc.prctl(38, 1, 0, 0, 0) < 0:  # PR_SET_NO_NEW_PRIVS
+            raise OSError(ctypes.get_errno(), "PR_SET_NO_NEW_PRIVS failed")
+        if libc.syscall(446, ruleset, 0) < 0:
+            raise OSError(ctypes.get_errno(), "landlock_restrict_self failed")
+    finally:
+        os.close(ruleset)
+
+
+def git_files(root: Path) -> set[str]:
+    result = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "-z"], cwd=root, capture_output=True, check=True)
+    paths = {name.decode("utf-8", errors="surrogateescape") for name in result.stdout.split(b"\0") if name}
+    # Runtime state is never a product change even if an agent edits .gitignore.
+    return {path for path in paths if path not in {".runtime", "backend/node_modules", "frontend/node_modules"}
+            and not path.startswith((".runtime/", "backend/node_modules/", "frontend/node_modules/"))}
+
+
+def _raw_requirement(path: Path, source_dir: Path) -> bool:
+    return path.name.lower() in {"requirements.yaml", "requirements.yml"} or path.resolve().is_relative_to(source_dir.resolve())
+
+
+def _copy_file(source: Path, target: Path) -> None:
+    if source.is_symlink() or any(parent.is_symlink() for parent in source.parents):
+        raise RuntimeError(f"Agent projection rejects symlink to runner files: {source}")
+    if target.is_symlink() or any(parent.is_symlink() for parent in target.parents):
+        raise RuntimeError(f"Agent projection rejects destination symlink: {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, target)
+
+
+def _merge_test_traceability(source: Path, target: Path) -> None:
+    incoming = json.loads(source.read_text(encoding="utf-8"))
+    existing = json.loads(target.read_text(encoding="utf-8")) if target.exists() else {}
+    if not isinstance(incoming, dict) or not isinstance(existing, dict):
+        raise RuntimeError(f"Traceability table must contain an object: {source}")
+    existing.update(incoming)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _initialize_sanitized_git(workspace: Path, original: Path) -> None:
+    def git(*args: str, input: str | None = None) -> str:
+        result = subprocess.run(["git", *args], cwd=workspace, input=input, text=True, capture_output=True, check=True)
+        return result.stdout.strip()
+
+    git("init", "-q")
+    git("config", "user.name", "ARC-Bench Agent")
+    git("config", "user.email", "agent@arcbench.local")
+    git("add", "-A")
+    tree = git("write-tree")
+    history = subprocess.run(["git", "log", "-5", "--format=%B%x00"], cwd=original, text=True, capture_output=True, check=True).stdout
+    messages = [message.strip() for message in history.split("\0") if message.strip()]
+    parent: str | None = None
+    for message in reversed(messages or ["ARC-Bench isolated baseline"]):
+        args = ["commit-tree", tree]
+        if parent:
+            args.extend(("-p", parent))
+        parent = git(*args, input=message + "\n")
+    git("update-ref", "HEAD", parent)
+
+
+def _link_dependency_packages(source: Path, target: Path) -> None:
+    # Package code remains read-only; build-tool caches live in the private
+    # node_modules root. Linking the entire root would break Vite's .vite-temp.
+    target.mkdir(parents=True, exist_ok=True)
+    for child in source.iterdir():
+        destination = target / child.name
+        if child.name.startswith(".vite") or child.name == ".cache":
+            continue
+        if child.name.startswith("@") and child.is_dir():
+            _link_dependency_packages(child, destination)
+        elif child.name == ".bin" and child.is_dir():
+            destination.mkdir()
+            for executable in child.iterdir():
+                destination.joinpath(executable.name).symlink_to(executable.resolve())
+        elif child.is_dir() or child.is_symlink():
+            destination.symlink_to(child.resolve(), target_is_directory=child.is_dir())
+        elif child.is_file():
+            shutil.copy2(child, destination)
+
+
+def prepare_agent_workspace(
+    output_dir: Path,
+    requirements_dir: Path,
+    role: str,
+    test_files: set[str],
+) -> Path:
+    workspace = Path(tempfile.mkdtemp(prefix=f"arcbench-{role}-"))
+    # Do not grant runtime directories which contain the authoritative project.
+    for root in ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/dev", "/ms-playwright", "/proc", "/sys"):
+        if output_dir.resolve().is_relative_to(Path(root).resolve()) or requirements_dir.resolve().is_relative_to(Path(root).resolve()):
+            raise RuntimeError(f"Authoritative project cannot be inside a sandbox runtime allowlist: {root}")
+    if role == "test":
+        paths = {
+            path for path in git_files(output_dir)
+            if path.startswith(".codex/skills/") or path == ".gitignore" or path in test_files
+        }
+    else:
+        paths = git_files(output_dir)
+    for relative in sorted(paths):
+        source = output_dir / relative
+        if source.is_file() and not _raw_requirement(source, requirements_dir):
+            _copy_file(source, workspace / relative)
+
+    if role == "test":
+        backend = workspace / "backend"
+        backend.mkdir(exist_ok=True)
+        (backend / "package.json").write_text(json.dumps({"private": True, "devDependencies": {"@playwright/test": "^1.57.0"}}) + "\n")
+        (backend / "playwright.config.js").write_text(
+            "const { defineConfig } = require('@playwright/test');\n"
+            "module.exports = defineConfig({testDir:'./test-e2e',testMatch:/.*\\.spec\\.js$/,workers:1});\n"
+        )
+    ignore = workspace / ".gitignore"
+    ignore.write_text((ignore.read_text() if ignore.exists() else "") + "\n.runtime/\nbackend/node_modules/\nfrontend/node_modules/\n")
+    for relative in ("backend/node_modules", "frontend/node_modules"):
+        if role == "test" and relative.startswith("frontend"):
+            continue
+        source = output_dir / relative
+        if source.is_dir():
+            target = workspace / relative
+            _link_dependency_packages(source, target)
+    _initialize_sanitized_git(workspace, output_dir)
+    return workspace
+
+
+class IsolatedAgent:
+    """One persistent Codex thread in a restricted worker process.
+
+    The authoritative project is never accessible to the worker. Synchronization
+    is performed by the trusted runner between turns; tests receive no product files.
+    """
+
+    def __init__(self, workspace: Path, output_dir: Path, requirements_dir: Path, role: str, test_files: set[str], model: str | None, instructions: str):
+        self.workspace = workspace
+        self.output_dir = output_dir
+        self.requirements_dir = requirements_dir
+        self.role = role
+        self.test_files = test_files
+        self.authorize_commit = role == "test"
+        self.closed = False
+        self.commit_message: str | None = None
+        self.baseline = self._snapshot()
+        self.process = subprocess.Popen(
+            [sys.executable, "-u", str(Path(__file__).with_name("agent_worker.py"))],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, text=True,
+            cwd=workspace, start_new_session=True,
+        )
+        dependency_roots = [str((output_dir / path).resolve()) for path in ("backend/node_modules", "frontend/node_modules") if (output_dir / path).is_dir() and (role != "test" or path.startswith("backend"))]
+        browser_cache = Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or str(Path.home() / ".cache/ms-playwright"))
+        if role != "test" and browser_cache.is_dir():
+            dependency_roots.append(str(browser_cache.resolve()))
+        for root in dependency_roots:
+            if output_dir.resolve().is_relative_to(Path(root)) or requirements_dir.resolve().is_relative_to(Path(root)):
+                self.close()
+                raise RuntimeError(f"Unsafe dependency sandbox root contains authoritative files: {root}")
+        try:
+            self._request({"action": "start", "workspace": str(workspace), "dependency_roots": dependency_roots, "model": model, "instructions": instructions})
+        except Exception:
+            self.close()
+            raise
+
+    def _snapshot(self) -> dict[str, str]:
+        hashes: dict[str, str] = {}
+        for relative in git_files(self.workspace):
+            path = self.workspace / relative
+            if path.is_symlink() or any(parent.is_symlink() for parent in path.parents):
+                raise RuntimeError(f"Agent workspace rejects symlink: {relative}")
+            if path.is_file():
+                hashes[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+        return hashes
+
+    def _request(self, payload: dict[str, Any]) -> SimpleNamespace:
+        self.process.stdin.write(json.dumps(payload) + "\n")
+        self.process.stdin.flush()
+        line = self.process.stdout.readline()
+        if not line:
+            raise RuntimeError(f"Isolated {self.role} worker exited (status={self.process.poll()})")
+        result = json.loads(line)
+        if result.get("worker_error"):
+            raise RuntimeError(f"Isolated {self.role} worker failed: {result['worker_error']}")
+        return SimpleNamespace(**result)
+
+    def run(self, prompt: str) -> SimpleNamespace:
+        old_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.workspace, text=True, capture_output=True, check=True).stdout.strip()
+        result = self._request({"action": "run", "prompt": prompt})
+        print(f"[codex][agent-metrics] role={self.role} duration_ms={getattr(result, 'duration_ms', None)} "
+              f"usage={json.dumps(getattr(result, 'usage', None))}", flush=True)
+        new_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.workspace, text=True, capture_output=True, check=True).stdout.strip()
+        if new_head != old_head and not self.authorize_commit:
+            raise RuntimeError(f"{self.role} agent committed before runner authorization")
+        if new_head != old_head:
+            count = subprocess.run(["git", "rev-list", "--count", f"{old_head}..{new_head}"], cwd=self.workspace, text=True, capture_output=True, check=True).stdout.strip()
+            if count != "1":
+                raise RuntimeError(f"{self.role} agent must create exactly one commit, got {count}")
+            self.commit_message = subprocess.run(["git", "log", "-1", "--format=%s"], cwd=self.workspace, text=True, capture_output=True, check=True).stdout.strip()
+        current = self._snapshot()
+        changed = {path for path in self.baseline.keys() | current.keys() if self.baseline.get(path) != current.get(path)}
+        if self.role in {"test", "test-review"}:
+            allowed = self.test_files
+            unexpected = {path for path in changed if path not in allowed and not (self.role == "test" and (path.startswith(".arc/traceability/") or path == ".gitignore"))}
+            if unexpected:
+                raise RuntimeError(f"{self.role} agent modified files outside its leaf scope: {sorted(unexpected)}")
+        for relative in sorted(changed):
+            if self.role == "test" and relative == ".gitignore":
+                continue
+            target = self.output_dir / relative
+            if _raw_requirement(target, self.requirements_dir):
+                raise RuntimeError(f"Agent attempted to write an original requirement file: {relative}")
+            if target.is_symlink():
+                raise RuntimeError(f"Agent synchronization rejects authoritative symlink: {relative}")
+            source = self.workspace / relative
+            if relative not in current:
+                if self.role == "test" and relative.startswith(".arc/traceability/"):
+                    raise RuntimeError(f"Test agent cannot delete shared traceability: {relative}")
+                if target.is_file():
+                    target.unlink()
+            elif self.role == "test" and relative.startswith(".arc/traceability/") and source.suffix == ".json":
+                if any(parent.is_symlink() for parent in target.parents):
+                    raise RuntimeError(f"Traceability synchronization rejects destination symlink: {target}")
+                _merge_test_traceability(source, target)
+            else:
+                _copy_file(source, target)
+        self.baseline = current
+        return result
+
+    def refresh(self) -> None:
+        # Reviewer changes must become visible to the existing implementation session.
+        for relative in sorted(git_files(self.output_dir)):
+            source = self.output_dir / relative
+            if source.is_file() and not _raw_requirement(source, self.requirements_dir):
+                _copy_file(source, self.workspace / relative)
+        ignore = self.workspace / ".gitignore"
+        ignore.write_text((ignore.read_text() if ignore.exists() else "") + "\n.runtime/\n")
+        self.baseline = self._snapshot()
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        if self.process.poll() is None:
+            try:
+                self.process.stdin.write('{"action":"close"}\n')
+                self.process.stdin.flush()
+                self.process.wait(timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        # Also stop servers spawned by model tools in this process group.
+        try:
+            os.killpg(self.process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        self.process.stdin.close()
+        self.process.stdout.close()

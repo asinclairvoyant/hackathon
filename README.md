@@ -20,13 +20,20 @@ The input directory must contain `requirements.yaml` with `id: ROOT`. ARC-Bench 
 authoritative task application in `--output-dir` before invoking the agent (including the selected
 evolution baseline). When running standalone, the agent can also copy a local `template/` directory
 if one is present. It discovers leaf nodes depth-first, then applies a stable topological order so
-every leaf dependency runs first while source order breaks ties. Each fresh session receives the
-original YAML content for every previously completed leaf first, followed by a separate section
-containing the current leaf to implement. Each leaf record includes its ancestor path, so inherited
-parent constraints remain available; future leaves are not exposed early. At session start the
-runner also captures the clean/dirty status and five most recent commits, and the prompt explicitly
-requires the model to inspect them before editing. The cumulative YAML context describes prior
-intent, while the current workspace and Git history provide the durable implementation handoff.
+every leaf dependency runs first while source order breaks ties. Test and implementation prompts
+contain only the current leaf's complete YAML, ancestor metadata, and recursively collected
+prerequisite nodes. Ancestor and prerequisite records omit `scenarios` and `children`. Unrelated
+completed leaves are not included. At session start the runner captures the authoritative Git
+status and five most recent commits, and requires the model to inspect its local Git status/log.
+
+Every agent runs in a private workspace under an inherited Linux Landlock filesystem allowlist.
+Test agents receive only test tooling, skills and test output files; no application source, dist,
+databases, or original Git objects. Implementation agents can read application and test code.
+Both roles are denied access to the authoritative project and original requirements files through
+absolute paths, symlinks, and original Git objects. Their Git histories preserve recent commit
+messages using sanitized trees; local hashes differ from the authoritative runner handoff.
+The runner imports permitted changes and records the real project commits. Linux with Landlock
+ABI >= 3 is required; unavailable isolation is a fatal setup error, never an unrestricted fallback.
 
 Each leaf runs through a test-first gate. A dedicated test session receives the same leaf scope and
 must create exactly one JavaScript Playwright `.spec.js` file for every scenario; each file may
@@ -37,14 +44,26 @@ the tests before implementation begins. Leaves without scenarios are rejected be
 gate would be undefined. The two supported ARC-Bench requirement trees omit scenario IDs by design,
 so the runner silently assigns stable IDs such as `REQ-1-1-1-SCN-1`.
 
-The implementation then runs in a separate session. Scenario test files are hash-protected, and
-the agent is forbidden to commit while it implements or repairs failures. The runner independently
-executes all files for the leaf through the template's `backend` Playwright runner, parses its JSON
-report, and verifies that every scenario file ran at least one case with no failures, flakes, or
-skips. It can return failures to the same implementation session for up to three attempts. Only
-after the gate passes does the runner authorize the implementation commit, then it reruns every
-scenario test and checks for a clean worktree. The Playwright config uses `ARC_WEB_BASE_URL` or
-`PLAYWRIGHT_BASE_URL` when supplied; otherwise it builds the React frontend and starts Express.
+The implementation runs in a separate persistent session. All scenario files and Playwright/DB
+test infrastructure are hash-protected. The runner calls the Playwright CLI directly, builds the
+frontend fresh and resets/seeds the database before each discovered test case. It parses JSON
+reports to reject missing, failed, flaky, or skipped cases. Dependencies and browser installation
+are managed by the trusted runner.
+
+Each implementation attempt must pass:
+
+- Current leaf tests, on every attempt.
+- Local regression tests selected from completed leaves by intersections between the current
+  Git product diff and each leaf's recorded modified files, plus the transitive prerequisite and
+  consumer graph. Missing impact metadata conservatively selects the earlier leaf.
+- Global regression of all completed leaves plus the current leaf on every tenth leaf and on
+  the final leaf. On other leaves this gate is explicitly logged as not scheduled.
+
+After three failed implementation gates, an independent test-review session may correct only the
+current leaf's tests. Scope, structure and discovery are revalidated, then the original implement
+session receives one fourth and final attempt. Another failure ends the run. Only after all required
+gates pass is the implementation commit authorized; content changes during authorization are
+rejected, and the required gates run again before the authoritative checkpoint is created.
 
 Failures are printed to standard error with node, phase, stage, and exception type. The runner also
 emits best-effort ARC runtime events (`test-failed`, `implement-failed`, or `run-failed`) and requests
@@ -69,8 +88,10 @@ The runner injects:
 
 Optional gate controls:
 
-- `ARCBENCH_TEST_REPAIR_ATTEMPTS` (default `3`)
-- `ARCBENCH_SCENARIO_TEST_TIMEOUT` seconds per leaf Playwright run (default `120`)
+- `ARCBENCH_SCENARIO_TEST_TIMEOUT` seconds per build/discovery/reset/test-case subprocess (default `120`)
+
+The repair policy is fixed at three implementation attempts, one test-review and one final attempt.
+Agent SDK duration and token usage are emitted as `[codex][agent-metrics]` logs.
 
 When `OPENAI_BASE_URL` is set, the agent registers that endpoint as a custom
 Responses API provider. This is important for compatible third-party endpoints

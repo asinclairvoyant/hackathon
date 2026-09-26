@@ -10,10 +10,11 @@ import shutil
 import subprocess
 import sys
 import textwrap
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from openai_codex import ApprovalMode, Codex, CodexConfig, Sandbox
+from agent_isolation import IsolatedAgent, prepare_agent_workspace
 
 import yaml
 
@@ -26,6 +27,8 @@ class RequirementModule:
     name: str
     subtree: dict[str, Any]
     ancestor_path: tuple[dict[str, Any], ...] = ()
+    dependency_context: tuple[dict[str, Any], ...] = ()
+    prerequisite_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -134,6 +137,7 @@ def load_root_modules(requirements_dir: Path) -> list[RequirementModule]:
         raise ValueError("ROOT must contain at least one child requirement")
 
     leaves: list[tuple[dict[str, Any], tuple[dict[str, Any], ...]]] = []
+    nodes_by_id: dict[str, dict[str, Any]] = {"ROOT": payload}
 
     def without_children(node: dict[str, Any]) -> dict[str, Any]:
         return {key: value for key, value in node.items() if key != "children"}
@@ -143,6 +147,9 @@ def load_root_modules(requirements_dir: Path) -> list[RequirementModule]:
         if not node_id:
             parent_id = str(ancestors[-1].get("id") or ancestors[-1].get("req_id") or "ROOT")
             raise ValueError(f"Requirement child of {parent_id} has no id")
+        if node_id in nodes_by_id:
+            raise ValueError(f"Duplicate requirement id: {node_id}")
+        nodes_by_id[node_id] = node
 
         node_children = [item for item in node.get("children", []) if isinstance(item, dict)]
         if not node_children:
@@ -169,18 +176,32 @@ def load_root_modules(requirements_dir: Path) -> list[RequirementModule]:
 
     indegree = {leaf_id: 0 for leaf_id in leaf_by_id}
     dependents: dict[str, list[str]] = {leaf_id: [] for leaf_id in leaf_by_id}
-    for leaf_id, (leaf, _) in leaf_by_id.items():
-        dependency_ids = {
+    leaf_prerequisites: dict[str, set[str]] = {}
+
+    def dependency_leaves(node_id: str) -> set[str]:
+        if node_id not in nodes_by_id:
+            raise ValueError(f"Unknown requirement dependency: {node_id}")
+        node = nodes_by_id[node_id]
+        node_children = [item for item in node.get("children", []) if isinstance(item, dict)]
+        if not node_children:
+            return {node_id}
+        result: set[str] = set()
+        for child in node_children:
+            result.update(dependency_leaves(str(child.get("id") or child.get("req_id"))))
+        return result
+
+    for leaf_id, (leaf, ancestors) in leaf_by_id.items():
+        dependency_references = {
             str(value).strip()
-            for value in (leaf.get("dependencies") or [])
+            for node in (*ancestors, leaf)
+            for value in (node.get("dependencies") or [])
             if str(value).strip()
         }
+        dependency_ids = {
+            target for reference in dependency_references for target in dependency_leaves(reference)
+        }
+        leaf_prerequisites[leaf_id] = dependency_ids
         for dependency_id in dependency_ids:
-            if dependency_id not in leaf_by_id:
-                raise ValueError(
-                    f"Leaf requirement {leaf_id} depends on unknown or non-leaf "
-                    f"requirement {dependency_id}"
-                )
             indegree[leaf_id] += 1
             dependents[dependency_id].append(leaf_id)
 
@@ -205,6 +226,33 @@ def load_root_modules(requirements_dir: Path) -> list[RequirementModule]:
         )
         raise ValueError(f"Leaf requirement dependency cycle detected: {cycle_ids}")
 
+    def dependency_context(leaf: dict[str, Any], ancestors: tuple[dict[str, Any], ...]) -> tuple[dict[str, Any], ...]:
+        seen: set[str] = set()
+        ordered: list[dict[str, Any]] = []
+
+        def visit(node: dict[str, Any]) -> None:
+            for raw_id in node.get("dependencies") or []:
+                visit_reference(str(raw_id).strip())
+
+        def visit_reference(dependency_id: str) -> None:
+            if dependency_id in seen:
+                return
+            if dependency_id not in nodes_by_id:
+                raise ValueError(f"Unknown dependency {dependency_id}")
+            seen.add(dependency_id)
+            dependency = nodes_by_id[dependency_id]
+            visit(dependency)
+            for prerequisite_id in sorted(leaf_prerequisites.get(dependency_id, set()), key=source_positions.__getitem__):
+                visit_reference(prerequisite_id)
+            ordered.append({key: value for key, value in dependency.items() if key not in {"scenarios", "children"}})
+            for child in dependency.get("children", []) or []:
+                if isinstance(child, dict):
+                    visit_reference(str(child.get("id") or child.get("req_id")))
+
+        for context_node in (*ancestors, leaf):
+            visit(context_node)
+        return tuple(ordered)
+
     ordered_leaves = [leaf_by_id[leaf_id] for leaf_id in ordered_ids]
     total = len(ordered_leaves)
     return [
@@ -215,6 +263,8 @@ def load_root_modules(requirements_dir: Path) -> list[RequirementModule]:
             name=str(leaf.get("name") or leaf.get("id") or leaf.get("req_id")).strip(),
             subtree=leaf,
             ancestor_path=ancestors,
+            dependency_context=dependency_context(leaf, ancestors),
+            prerequisite_ids=tuple(sorted(leaf_prerequisites[str(leaf.get("id") or leaf.get("req_id"))], key=source_positions.__getitem__)),
         )
         for index, (leaf, ancestors) in enumerate(ordered_leaves, start=1)
     ]
@@ -256,9 +306,11 @@ def _shared_developer_instructions(skills_dir: Path) -> str:
         Work only within that leaf while honoring constraints inherited from its ancestors. Do not
         ask for or read the complete requirements.yaml. Preserve work completed for earlier leaves.
 
-        This is a fresh session for the leaf. Before editing any file, inspect the handoff with
-        `git status --short` and `git log -5 --oneline`. Treat the checked-in application and commit
-        history as the source of truth for earlier leaves.
+        The runner supplies the current leaf, its ancestors, and transitive prerequisite nodes in
+        the prompt. Original requirement files are inaccessible at the OS level. Use only the
+        supplied requirement context. Inspect `git status --short` and `git log -5 --oneline`
+        before editing. The workspace has a sanitized Git history with preserved commit messages;
+        original object hashes appear in the runner handoff.
 
         ARC-Bench skills are available in {skills_dir}:
         - Read arcbench-runtime-signals/SKILL.md to report module progress when useful.
@@ -284,12 +336,14 @@ def _test_developer_instructions(skills_dir: Path) -> str:
         contain at least one direct Playwright `test(...)` case. It may contain as many test cases
         as the matching scenario needs, but must not cover scenarios assigned to other files. Do
         not use focused, skipped, expected-failure, parameterized, generated, or placeholder cases.
-        If dependencies are absent, use the existing backend and frontend lockfiles to install them;
-        do not alter package manifests or lockfiles. Ensure the configured Playwright browser is
-        available before running discovery.
+        Your isolated workspace contains only test tooling, skills, and test output paths.
+        Application source, bundled frontend assets, databases, original Git objects, and the raw
+        requirements YAML are inaccessible. Do not attempt to inspect implementation code or run
+        the application. The runner manages dependencies and checks discovery against the real app.
         Register exactly one traceability test record per scenario and set its scenario_id.
 
-        After checking test discovery, commit the tests and traceability records as one checkpoint.
+        After checking test discovery in the isolated test workspace, commit the tests and
+        traceability records as one checkpoint.
         The one-line message must have the form `<requirement-id> (tests): <concise summary>`.
         The tests may fail before implementation; never weaken them to obtain a passing result.
         Do not edit anything after the commit. Report its message and hash.
@@ -309,6 +363,10 @@ def _implement_developer_instructions(skills_dir: Path) -> str:
         delete, rename, bypass, skip, or weaken those tests. During implementation and repair turns,
         you are not permitted to create a git commit. Leave product changes uncommitted until the
         runner independently executes every scenario test and explicitly authorizes a final commit.
+        You may inspect implementation code, tests, and `git log`. The runner requires the current
+        leaf gate and impact-selected regression gate on every attempt, plus a global regression
+        gate every tenth leaf and on the final leaf. A commit is authorized only after all required
+        gates pass. Raw requirement YAML is inaccessible even through tool calls or Git objects.
         """
     ).strip()
 
@@ -338,7 +396,11 @@ def _requirement_record(item: RequirementModule) -> dict[str, Any]:
     return {
         "id": item.node_id,
         "name": item.name,
-        "ancestor_path": list(item.ancestor_path),
+        "ancestor_path": [
+            {key: value for key, value in node.items() if key not in {"scenarios", "children"}}
+            for node in item.ancestor_path
+        ],
+        "dependencies": list(item.dependency_context),
         "requirement": item.subtree,
     }
 
@@ -347,17 +409,20 @@ def _requirements_yaml(
     module: RequirementModule,
     completed_modules: list[RequirementModule],
 ) -> tuple[str, str]:
-    completed_yaml = yaml.safe_dump(
-        [_requirement_record(item) for item in completed_modules],
+    context_yaml = yaml.safe_dump(
+        {
+            "ancestors": _requirement_record(module)["ancestor_path"],
+            "dependencies": list(module.dependency_context),
+        },
         allow_unicode=True,
         sort_keys=False,
     ).strip()
     current_yaml = yaml.safe_dump(
-        _requirement_record(module),
+        module.subtree,
         allow_unicode=True,
         sort_keys=False,
     ).strip()
-    return completed_yaml, current_yaml
+    return context_yaml, current_yaml
 
 
 def _safe_identifier(value: str) -> str:
@@ -417,7 +482,7 @@ def _module_prompt(
     git_handoff: str,
     test_specs: list[ScenarioTestSpec],
 ) -> str:
-    completed_yaml, current_yaml = _requirements_yaml(module, completed_modules)
+    context_yaml, current_yaml = _requirements_yaml(module, completed_modules)
     test_command = _playwright_command_text(test_specs)
     tests_yaml = yaml.safe_dump(
         [
@@ -434,7 +499,6 @@ def _module_prompt(
         f"""
         Implement requirement leaf {module.index}/{module.total}: {module.node_id} - {module.name}
 
-        Requirement source directory: {requirements_dir}
         Skills directory: {skills_dir}
 
         Git handoff captured immediately before this session:
@@ -442,17 +506,12 @@ def _module_prompt(
         {git_handoff}
         ```
 
-        The following is the requirements.yaml content visible up to this leaf in dependency-aware
-        execution order. Requirements in the first section are already completed: do not
-        reimplement them, but preserve their behavior and use their original text as compatibility
-        context. The second section is the only requirement to implement in this session.
-
-        Already completed requirements (original YAML content):
+        Ancestors and transitive prerequisite nodes (scenarios and children removed):
         ```yaml
-        {completed_yaml}
+        {context_yaml}
         ```
 
-        Requirement to complete now (original YAML content):
+        Current leaf to complete (complete original node YAML, including all scenarios):
         ```yaml
         {current_yaml}
         ```
@@ -469,7 +528,8 @@ def _module_prompt(
 
         Your first shell checks must be `git status --short` and `git log -5 --oneline`.
         Implement the requirement and run the leaf test command. Fix product code until all tests
-        pass, but do not commit in this turn; the runner owns the pass gate. Do not start a
+        pass, but do not commit in this turn; the runner owns the current/local/global gates.
+        Preserve earlier behavior; use implementation, tests, and Git history as needed. Do not start a
         long-running server.
         """
     ).strip()
@@ -483,8 +543,7 @@ def _test_prompt(
     git_handoff: str,
     test_specs: list[ScenarioTestSpec],
 ) -> str:
-    completed_yaml, current_yaml = _requirements_yaml(module, completed_modules)
-    scenarios = module.subtree.get("scenarios", [])
+    context_yaml, current_yaml = _requirements_yaml(module, completed_modules)
     discovery_command = _playwright_list_command_text(test_specs)
     mappings = [
         {
@@ -499,7 +558,6 @@ def _test_prompt(
         Create acceptance tests for requirement leaf {module.index}/{module.total}:
         {module.node_id} - {module.name}
 
-        Requirement source directory: {requirements_dir}
         Skills directory: {skills_dir}
 
         Git handoff captured immediately before this session:
@@ -507,19 +565,14 @@ def _test_prompt(
         {git_handoff}
         ```
 
-        Already completed requirements (original YAML content; compatibility context only):
+        Ancestors and transitive prerequisite nodes (scenarios and children removed):
         ```yaml
-        {completed_yaml}
+        {context_yaml}
         ```
 
         Current leaf requirement (original YAML content; test this leaf only):
         ```yaml
         {current_yaml}
-        ```
-
-        Current leaf scenarios:
-        ```yaml
-        {yaml.safe_dump(scenarios, allow_unicode=True, sort_keys=False).strip()}
         ```
 
         Mandatory one-to-one scenario/test mapping:
@@ -533,7 +586,8 @@ def _test_prompt(
         scenario into multiple test cases whenever useful. Use accessible roles and names from the
         requirement instead of implementation-specific selectors.
 
-        Do not modify product implementation. Use the traceability skill to register one test row
+        Implementation code and original requirements files are inaccessible. Build tests from
+        the supplied requirement context only. Use the traceability skill to register one test row
         per mapping with req_id={module.node_id}, the exact scenario_id and file_path. Verify that
         Playwright `--list` discovers at least one test per file. Do not use `test.skip`,
         `test.fixme`, `test.fail`, `test.only`, or generated/parameterized cases. Commit the test
@@ -553,7 +607,7 @@ def _test_review_prompt(
     test_specs: list[ScenarioTestSpec],
     failure_reports: list[str],
 ) -> str:
-    completed_yaml, current_yaml = _requirements_yaml(module, completed_modules)
+    context_yaml, current_yaml = _requirements_yaml(module, completed_modules)
     mappings = [
         {
             "scenario_id": spec.scenario_id,
@@ -575,9 +629,9 @@ def _test_review_prompt(
         {git_handoff}
         ```
 
-        Already completed requirements (compatibility context only):
+        Ancestors and transitive prerequisite nodes (scenarios and children removed):
         ```yaml
-        {completed_yaml}
+        {context_yaml}
         ```
 
         Current leaf requirement and scenarios (authoritative):
@@ -1397,7 +1451,8 @@ def _post_review_repair_prompt(test_report: str, test_specs: list[ScenarioTestSp
 def _commit_authorization_prompt(module: RequirementModule, test_report: str) -> str:
     return textwrap.dedent(
         f"""
-        The runner has independently verified that every scenario test for {module.node_id} passes:
+        The runner has independently verified all required current-leaf, impact-selected local,
+        and scheduled global regression gates for {module.node_id}:
 
         ```text
         {test_report}
@@ -1416,6 +1471,125 @@ def _fallback_commit_message(module: RequirementModule, phase: str = "implementa
     return f"{module.node_id} ({phase}): {summary}"[:160]
 
 
+def _product_path(path: str) -> bool:
+    return not (
+        path.startswith((".arc/", ".codex/", "backend/test-e2e/", "requirements/"))
+        or path == ".gitignore"
+        or Path(path).name.lower() in {"requirements.yaml", "requirements.yml"}
+    )
+
+
+def _working_product_changes(output_dir: Path, start_head: str) -> set[str]:
+    result = subprocess.run(["git", "diff", "--name-only", "-z", start_head], cwd=output_dir, capture_output=True, check=True)
+    paths = {value.decode("utf-8", errors="surrogateescape") for value in result.stdout.split(b"\0") if value}
+    untracked = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=output_dir, capture_output=True, check=True)
+    paths.update(value.decode("utf-8", errors="surrogateescape") for value in untracked.stdout.split(b"\0") if value)
+    return {path for path in paths if _product_path(path)}
+
+
+def _select_local_regression(
+    module: RequirementModule,
+    completed_modules: list[RequirementModule],
+    changed_files: set[str],
+    impact_files: dict[str, set[str]],
+) -> list[RequirementModule]:
+    candidates = {item.node_id: item for item in [*completed_modules, module]}
+    dependencies_by_id = {}
+    for item in candidates.values():
+        dependencies = {str(node.get("id") or node.get("req_id")) for node in item.dependency_context}
+        dependencies.update(item.prerequisite_ids)
+        dependencies.update(str(value) for value in item.subtree.get("dependencies") or [])
+        dependencies_by_id[item.node_id] = dependencies & candidates.keys()
+
+    affected = {module.node_id}
+    affected.update(item.node_id for item in completed_modules if item.node_id not in impact_files or changed_files & impact_files[item.node_id])
+    # Propagate changes downstream only. A prerequisite selected for compatibility
+    # is not itself changed, so it must not pull in all unrelated sibling consumers.
+    changed = True
+    while changed:
+        old = set(affected)
+        for item in candidates.values():
+            if dependencies_by_id[item.node_id] & affected:
+                affected.add(item.node_id)
+        changed = affected != old
+
+    related = set(affected)
+    pending = list(affected)
+    while pending:
+        for dependency_id in dependencies_by_id[pending.pop()]:
+            if dependency_id not in related:
+                related.add(dependency_id)
+                pending.append(dependency_id)
+    return [item for item in completed_modules if item.node_id in related]
+
+
+def _run_requirement_gates(
+    output_dir: Path,
+    module: RequirementModule,
+    completed_modules: list[RequirementModule],
+    test_specs: list[ScenarioTestSpec],
+    implementation_start_head: str,
+    impact_files: dict[str, set[str]],
+) -> tuple[bool, str]:
+    changed_files = _working_product_changes(output_dir, implementation_start_head)
+    local = _select_local_regression(module, completed_modules, changed_files, impact_files)
+    global_due = module.index % 10 == 0 or module.index == module.total
+    gates = [("current-leaf", test_specs)]
+    gates.append(("local-regression", [spec for item in local for spec in _scenario_test_specs(item)]))
+    gates.append(("global-regression", [spec for item in [*completed_modules, module] for spec in _scenario_test_specs(item)] if global_due else []))
+    reports = [f"Gate plan: current={module.node_id}, changed_files={sorted(changed_files)}, "
+        f"local={[item.node_id for item in local]}, global_due={global_due}"]
+    all_passed = True
+    for name, specs in gates:
+        print(f"[codex][gate] node={module.node_id} gate={name} files={len(specs)} global_due={global_due}", flush=True)
+        if not specs:
+            reports.append(f"{name}: {'not scheduled' if name == 'global-regression' else 'no earlier affected leaves'}")
+            continue
+        passed, report = _run_scenario_tests(output_dir, specs)
+        reports.append(f"{name}: passed={passed}\n{report}")
+        all_passed = all_passed and passed
+    reports.append(f"All required gates passed={all_passed}")
+    return all_passed, _bounded_test_report(reports)
+
+
+def _ensure_dependencies(output_dir: Path) -> None:
+    for directory in ("backend", "frontend"):
+        root = output_dir / directory
+        lock = root / "package-lock.json"
+        manifest = root / "package.json"
+        if not manifest.is_file():
+            raise RuntimeError(f"Required package manifest is missing: {manifest}")
+        key = hashlib.sha256(manifest.read_bytes() + (lock.read_bytes() if lock.is_file() else b"")).hexdigest()
+        stamp = root / "node_modules" / ".arcbench-manifest-sha256"
+        if stamp.is_file() and stamp.read_text().strip() == key:
+            continue
+        # An assembled app with existing modules need not reinstall unchanged manifests.
+        if not stamp.exists() and (root / "node_modules").is_dir():
+            stamp.write_text(key)
+            continue
+        command = ["npm", "ci"] if lock.is_file() else ["npm", "install"]
+        result, error = _run_captured(command, cwd=root, timeout_seconds=300, env=os.environ.copy())
+        if error or result.returncode != 0:
+            raise RuntimeError(f"Dependency install failed in {directory}: {error or result.stdout + result.stderr}")
+        stamp.write_text(key)
+
+
+def _ensure_playwright_browser(output_dir: Path) -> None:
+    backend = output_dir / "backend"
+    probe = subprocess.run(
+        ["node", "-e", "const fs=require('fs'); const {chromium}=require('@playwright/test'); process.exit(fs.existsSync(chromium.executablePath())?0:1)"],
+        cwd=backend, capture_output=True, text=True,
+    )
+    if probe.returncode == 0:
+        return
+    result, error = _run_captured(
+        ["node", "node_modules/@playwright/test/cli.js", "install", "chromium"],
+        cwd=backend, timeout_seconds=300, env=os.environ.copy(),
+    )
+    if error or result.returncode != 0:
+        raise RuntimeError(f"Playwright browser installation failed: {error or result.stdout + result.stderr}")
+
+
 def implement_modules(
     requirements_dir: Path,
     output_dir: Path,
@@ -1423,17 +1597,16 @@ def implement_modules(
     skills_dir: Path,
 ) -> None:
     model = os.environ.get("MODEL", "").strip() or None
-    api_key = os.environ.get("OPENAI_API_KEY", "").strip()
     completed_modules: list[RequirementModule] = []
+    impact_files: dict[str, set[str]] = {}
 
     _set_failure_context(stage="checkpoint_repository_setup")
     _prepare_checkpoint_repo(output_dir, skills_dir)
 
-    _set_failure_context(stage="codex_client_startup")
-    with Codex(config=_codex_config(CodexConfig)) as codex:
-        if api_key:
-            _set_failure_context(stage="codex_login")
-            codex.login_api_key(api_key)
+    _set_failure_context(stage="runner_dependency_setup")
+    _ensure_dependencies(output_dir)
+    _ensure_playwright_browser(output_dir)
+    with ExitStack() as agents:
         for module in modules:
             _set_failure_context(
                 stage="scenario_test_mapping",
@@ -1454,13 +1627,14 @@ def implement_modules(
                 node_id=module.node_id,
                 phase="test",
             )
-            test_thread = codex.thread_start(
-                cwd=str(output_dir),
-                sandbox=Sandbox.full_access,
-                approval_mode=ApprovalMode.deny_all,
-                model=model,
-                developer_instructions=_test_developer_instructions(skills_dir),
+            allowed_test_files = {spec.test_file for spec in test_specs}
+            test_workspace = prepare_agent_workspace(output_dir, requirements_dir, "test", allowed_test_files)
+            test_skills = test_workspace / ".codex" / "skills"
+            test_thread = IsolatedAgent(
+                test_workspace, output_dir, requirements_dir, "test", allowed_test_files,
+                model, _test_developer_instructions(test_skills),
             )
+            agents.callback(test_thread.close)
             _set_failure_context(
                 stage="test_agent_run",
                 node_id=module.node_id,
@@ -1471,13 +1645,14 @@ def implement_modules(
                     module,
                     requirements_dir,
                     completed_modules,
-                    skills_dir,
+                    test_skills,
                     _git_handoff(output_dir),
                     test_specs,
                 )
             )
             if getattr(result, "error", None) is not None:
                 raise RuntimeError(f"Test agent failed on {module.node_id}: {result.error}")
+            test_thread.close()
 
             _set_failure_context(
                 stage="scenario_test_structure_validation",
@@ -1500,7 +1675,7 @@ def implement_modules(
                 output_dir,
                 skills_dir,
                 "commit",
-                message=_fallback_commit_message(module, "tests"),
+                message=test_thread.commit_message or _fallback_commit_message(module, "tests"),
             )
             test_status = _run_checkpoint(output_dir, skills_dir, "status")
             if str(test_status.get("status") or "").strip():
@@ -1539,13 +1714,13 @@ def implement_modules(
                 phase="implement",
             )
             implementation_start_head = _head(output_dir, skills_dir)
-            implementation_thread = codex.thread_start(
-                cwd=str(output_dir),
-                sandbox=Sandbox.full_access,
-                approval_mode=ApprovalMode.deny_all,
-                model=model,
-                developer_instructions=_implement_developer_instructions(skills_dir),
+            implementation_workspace = prepare_agent_workspace(output_dir, requirements_dir, "implement", allowed_test_files)
+            implementation_skills = implementation_workspace / ".codex" / "skills"
+            implementation_thread = IsolatedAgent(
+                implementation_workspace, output_dir, requirements_dir, "implement", allowed_test_files,
+                model, _implement_developer_instructions(implementation_skills),
             )
+            agents.callback(implementation_thread.close)
             # The escalation policy is intentionally fixed: three implementation attempts,
             # one independent test review, then one final implementation attempt.
             max_attempts = 3
@@ -1558,7 +1733,7 @@ def implement_modules(
                         module,
                         requirements_dir,
                         completed_modules,
-                        skills_dir,
+                        implementation_skills,
                         _git_handoff(output_dir),
                         test_specs,
                     )
@@ -1592,7 +1767,11 @@ def implement_modules(
                     node_id=module.node_id,
                     phase="implement",
                 )
-                tests_passed, test_report = _run_scenario_tests(output_dir, test_specs)
+                _ensure_dependencies(output_dir)
+                tests_passed, test_report = _run_requirement_gates(
+                    output_dir, module, completed_modules, test_specs,
+                    implementation_start_head, impact_files,
+                )
                 if tests_passed:
                     break
                 failure_reports.append(test_report)
@@ -1618,13 +1797,13 @@ def implement_modules(
                 )
                 review_allowed_files = {spec.test_file for spec in test_specs}
                 review_before = _workspace_hashes(output_dir)
-                review_thread = codex.thread_start(
-                    cwd=str(output_dir),
-                    sandbox=Sandbox.full_access,
-                    approval_mode=ApprovalMode.deny_all,
-                    model=model,
-                    developer_instructions=_test_review_developer_instructions(skills_dir),
+                review_workspace = prepare_agent_workspace(output_dir, requirements_dir, "test-review", allowed_test_files)
+                review_skills = review_workspace / ".codex" / "skills"
+                review_thread = IsolatedAgent(
+                    review_workspace, output_dir, requirements_dir, "test-review", allowed_test_files,
+                    model, _test_review_developer_instructions(review_skills),
                 )
+                agents.callback(review_thread.close)
                 _set_failure_context(
                     stage="test_review_agent_run",
                     node_id=module.node_id,
@@ -1643,6 +1822,7 @@ def implement_modules(
                     raise RuntimeError(
                         f"Test-review agent failed on {module.node_id}: {review_result.error}"
                     )
+                review_thread.close()
                 if _head(output_dir, skills_dir) != implementation_start_head:
                     raise RuntimeError(f"Test-review agent committed changes for {module.node_id}")
 
@@ -1662,6 +1842,7 @@ def implement_modules(
                 _validate_playwright_discovery(output_dir, test_specs)
                 protected_hashes = _test_file_hashes(output_dir, test_specs)
                 protected_infrastructure = _protected_test_infrastructure_hashes(output_dir)
+                implementation_thread.refresh()
 
                 final_attempt = max_attempts + 1
                 print(
@@ -1696,7 +1877,11 @@ def implement_modules(
                     node_id=module.node_id,
                     phase="implement",
                 )
-                tests_passed, test_report = _run_scenario_tests(output_dir, test_specs)
+                _ensure_dependencies(output_dir)
+                tests_passed, test_report = _run_requirement_gates(
+                    output_dir, module, completed_modules, test_specs,
+                    implementation_start_head, impact_files,
+                )
                 if not tests_passed:
                     _log_test_attempt_failure(
                         output_dir,
@@ -1715,7 +1900,7 @@ def implement_modules(
                 output_dir,
                 skills_dir,
                 "test-passed",
-                message=f"All scenario test cases passed for {module.node_id}",
+                message=f"All required current/local/global test gates passed for {module.node_id}",
                 node_id=module.node_id,
             )
             _set_failure_context(
@@ -1723,11 +1908,17 @@ def implement_modules(
                 node_id=module.node_id,
                 phase="implement",
             )
+            passed_product_files = _working_product_changes(output_dir, implementation_start_head)
+            commit_snapshot = _workspace_hashes(output_dir)
+            implementation_thread.authorize_commit = True
             commit_result = implementation_thread.run(
                 _commit_authorization_prompt(module, test_report)
             )
             if getattr(commit_result, "error", None) is not None:
                 raise RuntimeError(f"Implementation commit failed on {module.node_id}: {commit_result.error}")
+            implementation_thread.close()
+            if _workspace_hashes(output_dir) != commit_snapshot:
+                raise RuntimeError(f"Implementation agent changed files during commit for {module.node_id}")
             _validate_scenario_tests(output_dir, module, test_specs)
             if _test_file_hashes(output_dir, test_specs) != protected_hashes:
                 raise RuntimeError(f"Protected tests changed during commit for {module.node_id}")
@@ -1737,7 +1928,10 @@ def implement_modules(
                 node_id=module.node_id,
                 phase="implement",
             )
-            passed_after_commit, final_report = _run_scenario_tests(output_dir, test_specs)
+            passed_after_commit, final_report = _run_requirement_gates(
+                output_dir, module, completed_modules, test_specs,
+                implementation_start_head, impact_files,
+            )
             if not passed_after_commit:
                 raise RuntimeError(
                     f"Scenario tests stopped passing during commit for {module.node_id}:\n{final_report}"
@@ -1752,7 +1946,7 @@ def implement_modules(
                 output_dir,
                 skills_dir,
                 "commit",
-                message=_fallback_commit_message(module),
+                message=implementation_thread.commit_message or _fallback_commit_message(module),
             )
             status = _run_checkpoint(output_dir, skills_dir, "status")
             if str(status.get("status") or "").strip():
@@ -1766,6 +1960,7 @@ def implement_modules(
                 flush=True,
             )
             completed_modules.append(module)
+            impact_files[module.node_id] = passed_product_files
 
 
 def main() -> int:
