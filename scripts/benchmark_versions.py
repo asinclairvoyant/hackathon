@@ -19,7 +19,7 @@ import tarfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSIONS = {"v3.3": "261bedf", "v3.6": "0a50fcf"}
+VERSIONS = {"v3.3": "261bedf", "v3.6.1": "ff72996"}
 
 
 def write_json(path, value):
@@ -114,8 +114,9 @@ def prepare(args):
             path.write_text(source.replace(old, 'role={self.role} thread_id={self.process.pid} duration_ms='))
             worker = source_dir / 'agent_worker.py'
             source = worker.read_text()
-            source = source.replace('from main import _codex_config\n',
-                'from main import _codex_config\nfrom agent_transport import run_with_transport_recovery\n')
+            if 'from agent_transport import run_with_transport_recovery\n' not in source:
+                source = source.replace('from main import _codex_config\n',
+                    'from main import _codex_config\nfrom agent_transport import run_with_transport_recovery\n')
             worker.write_text(source.replace('result = thread.run(request["prompt"])',
                 'result = run_with_transport_recovery(thread, request["prompt"])'))
         for path in source_dir.glob("*.py"):
@@ -211,6 +212,8 @@ def summarize(run_dir):
     execution = run_dir / "agent-execution.json"
     if execution.exists():
         result.update(json.loads(execution.read_text()))
+    elif (run_dir / "container.json").exists():
+        result["status"] = "running"
     meter = run_dir / "meter.json"
     if meter.exists():
         result["meter"] = json.loads(meter.read_text())
@@ -224,7 +227,7 @@ def report(target):
     config = json.loads((target / "config.json").read_text())
     results = {version: summarize(target / version) for version in config["order"]}
     write_json(target / "comparison.json", {"config": config, "results": results})
-    rows = ["# v3.3 / v3.6 实测对比", "", f"相同 spreadsheet 需求，依赖排序前 {config['leaves']} 个叶节点；每版各一次，顺序运行。", "",
+    rows = ["# " + " / ".join(config['order']) + " 实测对比", "", f"相同 spreadsheet 需求，依赖排序前 {config['leaves']} 个叶节点；每版各一次，顺序运行。", "",
         "| 版本 | 完成节点 | 状态 | 端到端秒数 | SDK 总 token | 输入 token | 缓存输入 token | 输出 token | Meter token |", "|---|---:|---|---:|---:|---:|---:|---:|---:|"]
     for version, r in results.items():
         tokens = r["sdk_tokens"] or {}
@@ -234,7 +237,7 @@ def report(target):
     rows += ["", "两版使用相同的已验证依赖锁和有限次数的同会话连接恢复；比较的是这些共同修复后的版本编排，非未经修改的发布版。" if config.get('shared_transport_recovery') else "原始失败运行保留供故障排查。",
         "耗时包含 agent 的初始化、模型调用、构建、测试、修复和 checkpoint；不含 Docker 启动或额外平台部署。",
         "SDK usage.total 按线程作差，避免将修复及提交轮次的累计 token 重复相加。缓存输入已计入输入 token，推理 token 已计入输出 token。",
-        "v3.6 的模型累计秒数包含并发调用，不等同于端到端耗时。未完成全部 10 个节点的运行不能作为完整任务速度比较。",
+        f"含并发调用的模型累计秒数不等同于端到端耗时。未完成全部 {config['leaves']} 个节点的运行不能作为完整任务速度比较。",
         "SDK 模型耗时只累计成功返回的 turn；失败 turn 和恢复等待计入端到端耗时。SDK 未返回的用量可能缺失，Meter 用作辅助核对。",
         "Meter 差值是同一 API key 的账户统计；其他同时使用该 key 的调用会影响这个辅助指标。单次运行不消除随机性和缓存状态差异。", ""]
     for version, r in results.items():

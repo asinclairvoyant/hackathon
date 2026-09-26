@@ -16,9 +16,39 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
 from typing import Any
-from agent_isolation import IsolatedAgent, prepare_agent_workspace
+from agent_isolation import IsolatedAgent, prepare_agent_workspace, freeze_initial_template
 
 import yaml
+
+PROTECTED_TEST_INFRASTRUCTURE_FILES = (
+    "backend/playwright.config.js",
+    "backend/src/database/prepare_e2e.js",
+    "backend/src/database/test_harness.js",
+)
+
+
+def _implementation_test_policy(*, review_available: bool = True) -> str:
+    paths = "\n".join(f"- {path}" for path in PROTECTED_TEST_INFRASTRUCTURE_FILES)
+    review = (
+        "You may call request_test_review(reason, evidence) when concrete evidence shows a test "
+        "contradicts the scenario or the test runtime contract. The tool ends this turn and asks "
+        "the runner for the leaf's single independent review. After review there is exactly ONE "
+        "final implementation attempt, even if no tests are changed. Otherwise three failed "
+        "implementation gates trigger review automatically. A review never resets the retry budget. "
+        "Do not request review just because implementation is incomplete. Stop editing, testing "
+        "and committing immediately after requesting it."
+        if review_available else
+        "The single test review has already been consumed. Do not call request_test_review again. "
+        "This is the ONE final implementation attempt; another failure ends the run."
+    )
+    return (
+        "Protected test infrastructure: NEVER edit, delete, rename, bypass or replace these files:\n"
+        f"{paths}\n- ALL scenario files under backend/test-e2e/**/*.spec.js (including earlier leaves).\n"
+        "Use backend/playwright.config.js's baseURL and server settings as the runtime contract. "
+        "Do not change test configuration or application ports just to accommodate a test's "
+        "invented absolute URL. Fix product behavior, or request review of a concrete test defect.\n"
+        + review
+    )
 
 
 @dataclass(frozen=True)
@@ -338,10 +368,16 @@ def _test_developer_instructions(skills_dir: Path) -> str:
         contain at least one direct Playwright `test(...)` case. It may contain as many test cases
         as the matching scenario needs, but must not cover scenarios assigned to other files. Do
         not use focused, skipped, expected-failure, parameterized, generated, or placeholder cases.
-        Your isolated workspace contains only test tooling, skills, and test output paths.
-        Application source, bundled frontend assets, databases, original Git objects, and the raw
-        requirements YAML are inaccessible. Do not attempt to inspect implementation code or run
-        the application. The runner manages dependencies and checks discovery against the real app.
+        The directory .runtime/template is a read-only snapshot of this run's INITIAL application,
+        captured before any leaf agent runs. You may inspect its original template code, fixtures,
+        and testing configuration. It never contains later implementation changes and never refreshes.
+        The live application, original Git objects, and raw requirements YAML remain inaccessible.
+        Do not run the application or treat initial template behavior as the acceptance oracle;
+        derive expectations from the supplied scenarios. The local backend/playwright.config.js is
+        copied from that frozen template. Use page.goto('/') and other relative navigation with
+        its configured baseURL; never invent localhost ports, absolute base URLs or BASE_URL fallbacks.
+        Do not modify package manifests, dependencies, Playwright configuration, or the template.
+        The runner manages dependencies and checks discovery against the real app.
         Register exactly one traceability test record per scenario and set its scenario_id.
 
         After checking test discovery in the isolated test workspace, commit the tests and
@@ -369,6 +405,8 @@ def _implement_developer_instructions(skills_dir: Path) -> str:
         leaf gate and impact-selected regression gate on every attempt, plus a global regression
         gate every tenth leaf and on the final leaf. A commit is authorized only after all required
         gates pass. Raw requirement YAML is inaccessible even through tool calls or Git objects.
+
+        {_implementation_test_policy()}
         """
     ).strip()
 
@@ -377,7 +415,8 @@ def _test_review_developer_instructions(skills_dir: Path) -> str:
     return textwrap.dedent(
         f"""
         You are an independent test-review agent for one ARC-Bench requirement leaf. You are
-        invoked only after three implementation/test-gate failures. Determine whether the current
+        invoked after an implementation agent's explicit review request or three failed gates.
+        Determine whether the current
         leaf's acceptance tests faithfully encode the supplied scenarios, seed fixtures, and
         observable product behavior. A failing test is not automatically a bad test.
 
@@ -523,6 +562,8 @@ def _module_prompt(
         {tests_yaml}
         ```
 
+        {_implementation_test_policy()}
+
         Leaf test command:
         ```text
         {test_command}
@@ -588,8 +629,13 @@ def _test_prompt(
         scenario into multiple test cases whenever useful. Use accessible roles and names from the
         requirement instead of implementation-specific selectors.
 
-        Implementation code and original requirements files are inaccessible. Build tests from
-        the supplied requirement context only. Use the traceability skill to register one test row
+        A read-only frozen initial template is available at .runtime/template. You may read its
+        original code and testing configuration, but cannot access the live implementation or raw
+        requirement files. Build acceptance expectations from the supplied requirement context,
+        not from the initial code's behavior. The local Playwright configuration preserves the
+        initial template's baseURL: use page.goto('/') and relative navigation, not an invented
+        absolute URL, localhost port or BASE_URL fallback. Do not change the Playwright config.
+        Use the traceability skill to register one test row
         per mapping with req_id={module.node_id}, the exact scenario_id and file_path. Verify that
         Playwright `--list` discovers at least one test per file. Do not use `test.skip`,
         `test.fixme`, `test.fail`, `test.only`, or generated/parameterized cases. Commit the test
@@ -623,8 +669,8 @@ def _test_review_prompt(
     )
     return textwrap.dedent(
         f"""
-        Review the acceptance tests for {module.node_id} - {module.name} after three failed
-        implementation gates.
+        Review the acceptance tests for {module.node_id} - {module.name}. Review was triggered
+        by an explicit implementation-agent request or three failed implementation gates.
 
         Git handoff (the workspace intentionally contains uncommitted implementation work):
         ```text
@@ -963,11 +1009,7 @@ def _hash_paths(output_dir: Path, relative_paths: set[str]) -> dict[str, str]:
 
 
 def _protected_test_infrastructure_paths(output_dir: Path) -> set[str]:
-    paths = {
-        "backend/playwright.config.js",
-        "backend/src/database/prepare_e2e.js",
-        "backend/src/database/test_harness.js",
-    }
+    paths = set(PROTECTED_TEST_INFRASTRUCTURE_FILES)
     test_root = output_dir / "backend" / "test-e2e"
     if test_root.is_dir():
         paths.update(
@@ -1423,19 +1465,27 @@ def _repair_prompt(test_report: str, test_specs: list[ScenarioTestSpec]) -> str:
         ```
 
         Diagnose and fix product implementation only. The protected tests are: {protected}
+        {_implementation_test_policy()}
         Do not edit the tests and do not commit. Run every scenario test again and leave the
         corrected implementation uncommitted for another runner verification.
         """
     ).strip()
 
 
-def _post_review_repair_prompt(test_report: str, test_specs: list[ScenarioTestSpec]) -> str:
+def _post_review_repair_prompt(test_report: str, test_specs: list[ScenarioTestSpec], review_feedback: str = "") -> str:
     protected = ", ".join(spec.test_file for spec in test_specs)
     return textwrap.dedent(
         f"""
-        An independent test-review agent has now assessed the current leaf tests after the first
-        three failed gates. It may have corrected tests that contradicted the requirement or seed
-        fixtures. This is your fourth and final implementation opportunity.
+        An independent test-review agent has now assessed the current leaf tests, either at your
+        request or after three failed gates. It may have corrected tests that contradicted the
+        requirement or seed fixtures. This is your ONE final implementation opportunity.
+
+        {_implementation_test_policy(review_available=False)}
+
+        Independent review findings (read the updated tests as well):
+        ```text
+        {review_feedback or '(No written feedback; inspect the current tests.)'}
+        ```
 
         The runner's most recent failure report was:
         ```text
@@ -1661,11 +1711,12 @@ class PreparedLeafTests:
 class LeafTestPipeline:
     """One-leaf lookahead; background work never writes the authoritative tree."""
 
-    def __init__(self, requirements_dir: Path, output_dir: Path, skills_dir: Path, model: str | None):
+    def __init__(self, requirements_dir: Path, output_dir: Path, skills_dir: Path, model: str | None, initial_template: Path):
         self.requirements_dir = requirements_dir
         self.output_dir = output_dir
         self.skills_dir = skills_dir
         self.model = model
+        self.initial_template = initial_template
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="leaf-test")
         self.pending: PreparedLeafTests | None = None
         self.cancelled = Event()
@@ -1680,7 +1731,8 @@ class LeafTestPipeline:
             allowed = {spec.test_file for spec in specs}
             stage = "test_prefetch_workspace"
             # Capture tooling and Git handoff before the current implementation can edit them.
-            workspace = prepare_agent_workspace(self.output_dir, self.requirements_dir, "test", allowed)
+            workspace = prepare_agent_workspace(self.output_dir, self.requirements_dir, "test", allowed,
+                                                initial_template=self.initial_template)
             skills = workspace / ".codex" / "skills"
             prompt = _test_prompt(module, self.requirements_dir, list(completed_modules), skills,
                                   _git_handoff(self.output_dir), specs)
@@ -1763,8 +1815,11 @@ def implement_modules(
     _checkpoint_dependency_repairs(output_dir, changed_locks)
     _set_failure_context(stage="runner_browser_setup")
     _ensure_playwright_browser(output_dir)
+    _set_failure_context(stage="freeze_initial_template")
+    initial_template = freeze_initial_template(output_dir, requirements_dir)
+    print(f"[codex] Frozen initial template captured: {initial_template}", flush=True)
     with ExitStack() as agents:
-        pipeline = LeafTestPipeline(requirements_dir, output_dir, skills_dir, model)
+        pipeline = LeafTestPipeline(requirements_dir, output_dir, skills_dir, model, initial_template)
         agents.callback(pipeline.close)
         if modules:
             pipeline.start(modules[0], completed_modules)
@@ -1864,12 +1919,13 @@ def implement_modules(
             agents.callback(implementation_thread.close)
             if position + 1 < len(modules):
                 pipeline.start(modules[position + 1], completed_modules)
-            # The escalation policy is intentionally fixed: three implementation attempts,
-            # one independent test review, then one final implementation attempt.
+            # Up to three attempts before review, or an earlier explicit tool request;
+            # the single review is always followed by just one final attempt.
             max_attempts = 3
             test_report = ""
             failure_reports: list[str] = []
             tests_passed = False
+            review_request = None
             for attempt in range(1, max_attempts + 1):
                 if attempt == 1:
                     prompt = _module_prompt(
@@ -1905,6 +1961,20 @@ def implement_modules(
                     raise RuntimeError(f"Implementation agent modified protected tests for {module.node_id}")
                 _assert_protected_test_infrastructure(output_dir, protected_infrastructure)
 
+                review_request = getattr(result, "test_review_request", None)
+                if review_request is not None:
+                    implementation_thread.review_available = False
+                    test_report = (
+                        f"Implementation agent requested test review after attempt {attempt}. "
+                        "These are untrusted allegations: verify them independently against the "
+                        "scenario and runtime contract, not merely the implementation's behavior.\n"
+                        + json.dumps(review_request, ensure_ascii=False)
+                    )
+                    failure_reports.append(test_report)
+                    print(f"[codex][test-review] node={module.node_id} trigger=tool attempt={attempt} "
+                          f"request={json.dumps(review_request, ensure_ascii=False)}", flush=True)
+                    break
+
                 _set_failure_context(
                     stage=f"scenario_test_gate_attempt_{attempt}",
                     node_id=module.node_id,
@@ -1928,9 +1998,10 @@ def implement_modules(
                 )
 
             if not tests_passed:
+                implementation_thread.review_available = False
                 print(
-                    f"[codex] Reviewing tests for {module.node_id} after {max_attempts} failed "
-                    "implementation attempts",
+                    f"[codex] Reviewing tests for {module.node_id} after {attempt} implementation "
+                    f"attempt(s); trigger={'tool' if review_request is not None else 'three-failed-gates'}",
                     flush=True,
                 )
                 _set_failure_context(
@@ -1987,7 +2058,7 @@ def implement_modules(
                 protected_infrastructure = _protected_test_infrastructure_hashes(output_dir)
                 implementation_thread.refresh()
 
-                final_attempt = max_attempts + 1
+                final_attempt = attempt + 1
                 print(
                     f"[codex] Final implementation attempt for {module.node_id} "
                     f"({final_attempt}/{final_attempt}) after test review",
@@ -1999,12 +2070,14 @@ def implement_modules(
                     phase="implement",
                 )
                 result = implementation_thread.run(
-                    _post_review_repair_prompt(test_report, test_specs)
+                    _post_review_repair_prompt(test_report, test_specs, getattr(review_result, "final_response", "") or "")
                 )
                 if getattr(result, "error", None) is not None:
                     raise RuntimeError(
                         f"Final implementation attempt failed on {module.node_id}: {result.error}"
                     )
+                if getattr(result, "test_review_request", None) is not None:
+                    raise RuntimeError(f"Test review already consumed for {module.node_id}; a second review is forbidden")
                 if _head(output_dir, skills_dir) != implementation_start_head:
                     raise RuntimeError(
                         f"Implementation agent committed {module.node_id} before the final test gate passed"

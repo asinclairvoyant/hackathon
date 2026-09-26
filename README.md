@@ -27,8 +27,11 @@ completed leaves are not included. At session start the runner captures the auth
 status and five most recent commits, and requires the model to inspect its local Git status/log.
 
 Every agent runs in a private workspace under an inherited Linux Landlock filesystem allowlist.
-Test agents receive only test tooling, skills and test output files; no application source, dist,
-databases, or original Git objects. Implementation agents can read application and test code.
+Test agents can inspect a sanitized, read-only snapshot of this run's initial application at
+`.runtime/template`, including original template source, fixtures and testing configuration.
+The runner captures it once after dependency setup and before any leaf session; it never updates
+from later implementation changes. Original requirements, environment/secret files, runtime events
+and original Git objects are excluded. Implementation agents read the latest application and tests.
 Both roles are denied access to the authoritative project and original requirements files through
 absolute paths, symlinks, and original Git objects. Their Git histories preserve recent commit
 messages using sanitized trees; local hashes differ from the authoritative runner handoff.
@@ -49,8 +52,11 @@ three attempts, test review and final attempt. Only a terminal run failure cance
 prefetch work; a prefetch failure logs its own leaf/phase and prevents
 that leaf's implementation. Pipeline preparation/readiness/wait/promotion/cancellation are logged
 as `[codex][pipeline]` events. Authoritative tests and Git checkpoints remain strictly ordered.
-Test workspaces copy only the installed Playwright tooling into private `node_modules`, so a
-concurrent implementation dependency reinstall cannot break their generation or discovery.
+The frozen template includes only the required Playwright dependency packages. Test workspaces
+link to this read-only tooling rather than live application dependencies, so concurrent `npm ci`
+cannot break discovery. Their local Playwright configuration is copied from the initial template,
+including its original `use.baseURL` contract. Prompts require relative navigation such as
+`page.goto('/')`, prohibit invented localhost URLs/ports, and prohibit editing test infrastructure.
 
 Each leaf runs through a test-first gate. A dedicated test session receives the same leaf scope and
 must create exactly one JavaScript Playwright `.spec.js` file for every scenario; each file may
@@ -76,9 +82,22 @@ Each implementation attempt must pass:
 - Global regression of all completed leaves plus the current leaf on every tenth leaf and on
   the final leaf. On other leaves this gate is explicitly logged as not scheduled.
 
-After three failed implementation gates, an independent test-review session may correct only the
-current leaf's tests. Scope, structure and discovery are revalidated, then the original implement
-session receives one fourth and final attempt. Another failure ends the run. Only after all required
+Implementation developer, initial-task and repair prompts explicitly forbid changes to
+`backend/playwright.config.js`, `backend/src/database/prepare_e2e.js`,
+`backend/src/database/test_harness.js`, and every `backend/test-e2e/**/*.spec.js` file.
+
+Before review, the implementation agent can call the native Codex dynamic tool
+`request_test_review(reason, evidence)` to report a concrete contradiction between a test and its
+scenario or runtime contract. The worker interrupts the implementation turn and returns the request
+to the runner; requesting review cannot authorize test edits or a commit. Alternatively, after
+three failed implementation gates the runner triggers review automatically. Each leaf has exactly
+one review regardless of the trigger. An independent review session may correct only the current
+leaf's tests. Scope, structure and discovery are revalidated, then the original implement session
+receives exactly ONE final attempt, even if review changes nothing. This is attempt 2, 3 or 4 when
+review is requested during attempt 1, 2 or 3 respectively; automatic review still yields attempt 4.
+Further review requests are denied, and another failure ends the run. Accepted handoffs never
+trigger connection recovery that resumes implementation before review. Reviewer findings are
+included in the final implementation prompt. Only after all required
 gates pass is the implementation commit authorized; content changes during authorization are
 rejected, and the required gates run again before the authoritative checkpoint is created.
 
@@ -122,7 +141,9 @@ The trusted runner synchronizes lockfiles whose root dependency records differ f
 an install stamp must pass `npm ls`; an interrupted installation cannot be accepted merely
 because its directory exists. The bundled frontend lockfile includes all declared test tools.
 
-The repair policy is fixed at three implementation attempts, one test-review and one final attempt.
+The repair policy permits up to three pre-review attempts, one requested/automatic review, and
+exactly one post-review final attempt. Protected-file violations remain fatal; requesting review
+does not bypass scope checks, test protection, or current/local/global commit gates.
 Agent SDK duration and token usage are emitted as `[codex][agent-metrics]` logs.
 
 When `OPENAI_BASE_URL` is set, the agent registers that endpoint as a custom
@@ -135,8 +156,8 @@ See `examples/model_calling.py` for Chat Completions and Responses examples.
 
 ## Version Benchmark
 
-`scripts/benchmark_versions.py` compares the committed v3.3 (`261bedf`) and v3.6
-(`0a50fcf`) runners in the same Docker image. Each version runs once, sequentially,
+`scripts/benchmark_versions.py` compares the committed v3.3 (`261bedf`) and v3.6.1
+(`ff72996`) runners in the same Docker image. Each version runs once, sequentially,
 from its original starter template with a shared validated dependency baseline.
 Before any model calls, a preflight synchronizes the starter lockfiles, verifies
 clean dependency installation for both projects, and builds the frontend. Both

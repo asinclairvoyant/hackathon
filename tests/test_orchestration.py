@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import yaml
 import main
-from agent_isolation import IsolatedAgent, prepare_agent_workspace, _merge_test_traceability
+from agent_isolation import IsolatedAgent, prepare_agent_workspace, _merge_test_traceability, freeze_initial_template, initial_template_path
 
 
 def leaf(node_id: str, dependencies: list[str] | None = None, index: int = 1, total: int = 4) -> main.RequirementModule:
@@ -128,6 +128,23 @@ class DependencySetupTests(unittest.TestCase):
 
 
 class RequirementContextTests(unittest.TestCase):
+    def test_implementation_prompts_explicitly_list_protection_and_review_budget(self):
+        current = leaf("CURRENT")
+        specs = main._scenario_test_specs(current)
+        prompts = [main._implement_developer_instructions(Path("/skills")),
+                   main._module_prompt(current, Path("/requirements"), [], Path("/skills"), "handoff", specs),
+                   main._repair_prompt("wrong URL", specs), main._post_review_repair_prompt("wrong URL", specs, "review findings")]
+        for prompt in prompts:
+            for path in main.PROTECTED_TEST_INFRASTRUCTURE_FILES:
+                self.assertIn(path, prompt)
+            self.assertIn("backend/test-e2e/**/*.spec.js", prompt)
+            self.assertIn("request_test_review", prompt)
+        self.assertIn("already been consumed", prompts[-1])
+        self.assertIn("review findings", prompts[-1])
+        test_prompt = main._test_prompt(current, Path("/requirements"), [], Path("/skills"), "handoff", specs)
+        self.assertIn(".runtime/template", test_prompt)
+        self.assertIn("page.goto('/')", test_prompt)
+
     def test_inherited_folder_dependency_expands_all_nested_leaves(self):
         with tempfile.TemporaryDirectory() as directory:
             a, b, c = (leaf(name) for name in ("A", "B", "C"))
@@ -210,6 +227,26 @@ class RegressionGateTests(unittest.TestCase):
 
 
 class KernelIsolationTests(unittest.TestCase):
+    def test_all_test_sessions_read_same_startup_snapshot_not_later_product_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            agent, test_path = self.staged_agent(directory)
+            original = agent.output_dir
+            source = original / "backend/src/app.js"
+            source.parent.mkdir()
+            source.write_text("original template implementation")
+            (agent.requirements_dir / "requirements.yaml").write_text("secret original YAML")
+            (original / ".env").write_text("SECRET=fake")
+            frozen = freeze_initial_template(original, agent.requirements_dir)
+            source.write_text("implementation from a later leaf")
+            (original / "backend/playwright.config.js").write_text("wrong replacement config")
+            for _ in range(2):
+                workspace = prepare_agent_workspace(original, agent.requirements_dir, "test", {test_path}, initial_template=frozen)
+                self.assertEqual((workspace / ".runtime/template/backend/src/app.js").read_text(), "original template implementation")
+                self.assertIn("3000", (workspace / "backend/playwright.config.js").read_text())
+                self.assertFalse((workspace / ".runtime/template/requirements/requirements.yaml").exists())
+                self.assertFalse((workspace / ".runtime/template/.env").exists())
+                self.assertEqual(initial_template_path(workspace), frozen)
+
     def test_abort_unblocks_outstanding_worker_request(self):
         agent = object.__new__(IsolatedAgent)
         agent.role, agent.closed = "test", False
@@ -240,7 +277,7 @@ class KernelIsolationTests(unittest.TestCase):
             workspace = prepare_agent_workspace(agent.output_dir, agent.requirements_dir, "test", agent.test_files)
             (installed / "playwright" / "index.js").write_text("replacement during npm ci")
             self.assertEqual((workspace / "backend/node_modules/playwright/index.js").read_text(), "original tooling")
-            self.assertFalse((workspace / "backend/node_modules/playwright").is_symlink())
+            self.assertTrue((workspace / "backend/node_modules/playwright").resolve().is_relative_to(initial_template_path(workspace)))
 
     def staged_agent(self, directory):
         original = Path(directory) / "original"
@@ -251,6 +288,10 @@ class KernelIsolationTests(unittest.TestCase):
         subprocess.run(["git", "config", "user.name", "Test"], cwd=original, check=True)
         subprocess.run(["git", "config", "user.email", "test@localhost"], cwd=original, check=True)
         subprocess.run(["git", "commit", "--allow-empty", "-qm", "baseline"], cwd=original, check=True)
+        backend = original / "backend"
+        backend.mkdir()
+        (backend / "package.json").write_text('{"private":true}')
+        (backend / "playwright.config.js").write_text("module.exports={use:{baseURL:'http://127.0.0.1:3000'}};\n")
         test_path = "backend/test-e2e/requirements/current/scenario.spec.js"
         workspace = prepare_agent_workspace(original, requirements, "test", {test_path})
         # No model calls: exercise the real synchronization code with a local fake worker turn.
@@ -258,6 +299,7 @@ class KernelIsolationTests(unittest.TestCase):
         agent.workspace, agent.output_dir, agent.requirements_dir = workspace, original, requirements
         agent.role, agent.test_files, agent.authorize_commit = "test", {test_path}, True
         agent.commit_message, agent.pending_snapshot = None, None
+        agent.review_available = False
         agent.baseline = agent._snapshot()
 
         def turn(payload):
@@ -328,6 +370,8 @@ class KernelIsolationTests(unittest.TestCase):
             source = original / "backend" / "src" / "app.js"
             source.parent.mkdir(parents=True)
             source.write_text("PRIVATE_PRODUCT_SOURCE")
+            (original / "backend/package.json").write_text('{"private":true}')
+            (original / "backend/playwright.config.js").write_text("module.exports={use:{baseURL:'http://127.0.0.1:3000'}};\n")
             test_path = "backend/test-e2e/requirements/current/scenario.spec.js"
             test_file = original / test_path
             test_file.parent.mkdir(parents=True)
@@ -348,13 +392,22 @@ class KernelIsolationTests(unittest.TestCase):
                 # The symlink demonstrates a kernel-level denial, not merely a hidden filename.
                 (workspace / "escape").symlink_to(original, target_is_directory=True)
                 parent_descriptor = os.open(raw, os.O_RDONLY)
+                frozen = initial_template_path(workspace)
+                readonly_roots = [frozen] if frozen is not None else []
+                frozen_check = (
+                    "assert (w/'.runtime/template/backend/src/app.js').read_text()=='PRIVATE_PRODUCT_SOURCE'\n"
+                    "assert not (w/'.runtime/template/requirements/requirements.yaml').exists()\n"
+                    "try: (w/'.runtime/template/backend/src/app.js').write_text('tamper'); raise AssertionError('snapshot writable')\n"
+                    "except PermissionError: pass\n"
+                ) if role == "test" else ""
                 script = (
                     "from pathlib import Path; from agent_isolation import enforce_landlock; "
-                    f"w=Path({str(workspace)!r}); enforce_landlock(w, []); "
+                    f"w=Path({str(workspace)!r}); enforce_landlock(w, [Path(p) for p in {[str(path) for path in readonly_roots]!r}]); "
                     f"paths=[Path({str(raw)!r}),Path({str(source)!r}),w/'escape/backend/src/app.js', "
                     f"Path('/proc/{os.getpid()}/fd/{parent_descriptor}'), Path('/proc/{os.getpid()}/mem')]; "
                     "\nfor p in paths:\n try: p.read_bytes(); raise AssertionError('read escaped: '+str(p))\n except PermissionError: pass\n"
                     "assert (w/'backend/test-e2e/requirements/current/scenario.spec.js').read_text()=='test code'\n"
+                    + frozen_check +
                     "import subprocess\n"
                     "r=subprocess.run(['git','log','-1','--format=%s'],cwd=w,capture_output=True,text=True)\n"
                     "assert r.returncode==0, r.stderr\n"
@@ -366,7 +419,7 @@ class KernelIsolationTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
-    def exercise(self, gate_results: list[bool]):
+    def exercise(self, gate_results: list[bool], *, request_on_attempt: int | None = None, request_again=False):
         events: list[tuple[str, bool]] = []
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -380,6 +433,8 @@ class WorkflowTests(unittest.TestCase):
                     self.test_files = test_files
                     self.authorize_commit = role == "test"
                     self.commit_message = None
+                    self.review_available = role == "implement"
+                    self.attempts = 0
 
                 def run(self, prompt, *, sync=True):
                     events.append((self.role, self.authorize_commit))
@@ -388,7 +443,12 @@ class WorkflowTests(unittest.TestCase):
                             target = self.output / path
                             target.parent.mkdir(parents=True, exist_ok=True)
                             target.write_text("const {test}=require('@playwright/test'); test('scenario',()=>{});\n")
-                    return SimpleNamespace(error=None)
+                    request = None
+                    if self.role == "implement" and not self.authorize_commit:
+                        self.attempts += 1
+                        if self.attempts == request_on_attempt or (request_again and not self.review_available):
+                            request = {"reason": "Test hardcodes the wrong port", "evidence": ["test uses 5173; config uses 3000"]}
+                    return SimpleNamespace(error=None, test_review_request=request, final_response="review findings")
 
                 def close(self):
                     pass
@@ -403,6 +463,7 @@ class WorkflowTests(unittest.TestCase):
                     events.append(("refresh", False))
 
             with patch.object(main, "_prepare_checkpoint_repo"), patch.object(main, "_ensure_dependencies", return_value=set()), patch.object(main, "_ensure_playwright_browser"), \
+                patch.object(main, "freeze_initial_template", return_value=root), \
                 patch.object(main, "_head", return_value="baseline"), patch.object(main, "_git_handoff", return_value="handoff"), \
                 patch.object(main, "prepare_agent_workspace", return_value=root), patch.object(main, "IsolatedAgent", Agent), \
                 patch.object(main, "_validate_playwright_discovery"), patch.object(main, "_assert_test_phase_scope"), \
@@ -433,9 +494,39 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("4 implementation attempts", str(error))
         self.assertNotIn(("implement", True), events)
 
+    def test_tool_request_before_first_gate_reviews_then_one_final_attempt(self):
+        events, error = self.exercise([True, True], request_on_attempt=1)
+        self.assertIsNone(error)
+        self.assertEqual(events, [("test", True), ("implement", False), ("test-review", False),
+                                  ("refresh", False), ("implement", False), ("implement", True)])
+
+    def test_tool_request_after_one_failed_gate_skips_remaining_normal_attempts(self):
+        events, error = self.exercise([False, True, True], request_on_attempt=2)
+        self.assertIsNone(error)
+        self.assertEqual(events.count(("implement", False)), 3)
+        self.assertEqual(events.count(("test-review", False)), 1)
+
+    def test_tool_requested_review_final_failure_exits_without_extra_attempts(self):
+        events, error = self.exercise([False], request_on_attempt=1)
+        self.assertIn("2 implementation attempts", str(error))
+        self.assertEqual(events.count(("implement", False)), 2)
+        self.assertNotIn(("implement", True), events)
+
+    def test_second_review_request_after_review_never_restarts_budget(self):
+        events, error = self.exercise([], request_on_attempt=1, request_again=True)
+        self.assertIn("second review is forbidden", str(error))
+        self.assertEqual(events.count(("test-review", False)), 1)
+        self.assertEqual(events.count(("implement", False)), 2)
+
+    def test_third_attempt_request_still_has_only_one_final_attempt(self):
+        events, error = self.exercise([False, False, True, True], request_on_attempt=3)
+        self.assertIsNone(error)
+        self.assertEqual(events.count(("implement", False)), 4)
+        self.assertEqual(events.count(("test-review", False)), 1)
+
 
 class PipelinedWorkflowTests(unittest.TestCase):
-    def exercise(self, *, late_tests=False, implementation_error=False, test_error=False, gate_failures=0):
+    def exercise(self, *, late_tests=False, implementation_error=False, test_error=False, gate_failures=0, request_review=False):
         events = []
         next_started, next_generated = threading.Event(), threading.Event()
         implement_started, release_tests = threading.Event(), threading.Event()
@@ -452,7 +543,7 @@ class PipelinedWorkflowTests(unittest.TestCase):
             counter = [0]
             gate_counts = {}
 
-            def prepare(output, requirements, role, test_files):
+            def prepare(output, requirements, role, test_files, **kwargs):
                 counter[0] += 1
                 workspace = root / f"{role}-{counter[0]}"
                 workspace.mkdir()
@@ -463,6 +554,8 @@ class PipelinedWorkflowTests(unittest.TestCase):
                     self.workspace, self.output, self.role, self.test_files = workspace, output, role, test_files
                     self.node = next(module.node_id for module in modules if {spec.test_file for spec in main._scenario_test_specs(module)} == test_files)
                     self.authorize_commit, self.commit_message = role == "test", None
+                    self.review_available = role == "implement"
+                    self.attempts = 0
 
                 def run(self, prompt, *, sync=True):
                     events.append(("run", self.role, self.node, self.authorize_commit))
@@ -494,7 +587,12 @@ class PipelinedWorkflowTests(unittest.TestCase):
                             raise RuntimeError("Next tests did not complete during implementation")
                     if self.role == "implement" and self.authorize_commit:
                         self.commit_message = f"implement {self.node}"
-                    return SimpleNamespace(error=None)
+                    review_request = None
+                    if self.role == "implement" and not self.authorize_commit:
+                        self.attempts += 1
+                        if request_review and self.node == "A" and self.attempts == 1:
+                            review_request = {"reason": "Wrong URL", "evidence": ["config uses 3000"]}
+                    return SimpleNamespace(error=None, test_review_request=review_request)
 
                 def sync_changes(self):
                     events.append(("promote", self.node, head[0]))
@@ -537,6 +635,7 @@ class PipelinedWorkflowTests(unittest.TestCase):
                 return passed, "gate report"
 
             with patch.object(main, "_prepare_checkpoint_repo"), patch.object(main, "_ensure_dependencies", return_value=set()), patch.object(main, "_ensure_playwright_browser"), \
+                patch.object(main, "freeze_initial_template", return_value=root), \
                 patch.object(main, "_head", side_effect=lambda *args: head[0]), patch.object(main, "_git_handoff", side_effect=lambda *args: head[0]), \
                 patch.object(main, "prepare_agent_workspace", side_effect=prepare), patch.object(main, "IsolatedAgent", Agent), \
                 patch.object(main, "_validate_playwright_discovery"), patch.object(main, "_assert_test_phase_scope"), \
@@ -587,6 +686,15 @@ class PipelinedWorkflowTests(unittest.TestCase):
         self.assertEqual(events.count(("run", "implement", "A", False)), 4)
         self.assertIn(("run", "test-review", "A", False), events)
         self.assertIn(("refresh", "A"), events)
+        self.assertIn(("promote", "B", "implement A"), events)
+        self.assertFalse(any(event[0] == "abort" for event in events))
+
+    def test_prefetched_tests_stay_staged_during_early_tool_requested_review(self):
+        events, error, _ = self.exercise(request_review=True)
+        self.assertIsNone(error)
+        self.assertEqual(events.count(("run", "implement", "A", False)), 2)
+        self.assertEqual(events.count(("run", "test-review", "A", False)), 1)
+        self.assertEqual(events.count(("generated", "B")), 1)
         self.assertIn(("promote", "B", "implement A"), events)
         self.assertFalse(any(event[0] == "abort" for event in events))
 

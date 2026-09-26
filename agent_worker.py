@@ -7,8 +7,10 @@ import sys
 import traceback
 from pathlib import Path
 
-from openai_codex import ApprovalMode, Codex, CodexConfig, Sandbox
+from openai_codex import CodexConfig, Thread
+from openai_codex.client import CodexClient
 from agent_isolation import enforce_landlock
+from agent_review import REVIEW_TOOL, TestReviewControl, run_reviewable_turn
 from agent_transport import run_with_transport_recovery
 from main import _codex_config
 
@@ -25,6 +27,8 @@ def worker() -> None:
     os.environ["TMPDIR"] = str(temporary)
     for variable in ("ARCBENCH_OUTPUT_DIR", "ARCBENCH_PROJECT_DIR", "ARCBENCH_TEMPLATE_DIR"):
         os.environ[variable] = str(workspace)
+    if request["role"] == "test":
+        os.environ["ARCBENCH_TEMPLATE_DIR"] = str(workspace / ".runtime/template")
     os.environ["ARCBENCH_TRACEABILITY_DIR"] = ".arc/traceability"
     os.environ["ARCBENCH_RUNNER_EVENTS_PATH"] = ".arc/runner-events.jsonl"
     enforce_landlock(workspace, [Path(path) for path in request["dependency_roots"]])
@@ -35,23 +39,30 @@ def worker() -> None:
         pass
     else:
         raise RuntimeError("Kernel isolation self-test failed: worker source is readable")
-    with Codex(config=_codex_config(CodexConfig)) as codex:
+    control = TestReviewControl(request["role"])
+    with CodexClient(config=_codex_config(CodexConfig), approval_handler=control) as codex:
+        codex.initialize()
         key = os.environ.get("OPENAI_API_KEY", "").strip()
         if key:
-            codex.login_api_key(key)
-        thread = codex.thread_start(cwd=str(workspace), sandbox=Sandbox.full_access,
-            approval_mode=ApprovalMode.deny_all, model=request["model"],
-            developer_instructions=request["instructions"])
+            codex.account_login_start({"type": "apiKey", "apiKey": key})
+        params = {"cwd": str(workspace), "sandbox": "danger-full-access", "approvalPolicy": "never",
+                  "model": request["model"], "developerInstructions": request["instructions"]}
+        if request["role"] == "implement":
+            params["dynamicTools"] = [REVIEW_TOOL]
+        started = codex.thread_start(params)
+        thread = Thread(codex, started.thread.id)
+        control.thread_id = thread.id
         print(json.dumps({"ready": True, "isolation": "landlock"}), flush=True)
         for line in sys.stdin:
             request = json.loads(line)
             if request["action"] == "close":
                 return
-            result = run_with_transport_recovery(thread, request["prompt"])
+            control.begin_turn(request.get("review_allowed", False))
+            result = run_reviewable_turn(thread, codex, control, request["prompt"], run_with_transport_recovery)
             usage = result.usage.total.model_dump(by_alias=True) if getattr(result, "usage", None) else None
             print(json.dumps({"error": str(result.error) if result.error else None,
                 "final_response": result.final_response, "duration_ms": result.duration_ms,
-                "usage": usage}, ensure_ascii=False), flush=True)
+                "usage": usage, "test_review_request": control.request}, ensure_ascii=False), flush=True)
 
 
 if __name__ == "__main__":

@@ -161,11 +161,34 @@ def _copy_test_tooling(source: Path, target: Path) -> None:
     (executables / "playwright-test").symlink_to("../@playwright/test/cli.js")
 
 
+def freeze_initial_template(output_dir: Path, requirements_dir: Path) -> Path:
+    """One sanitized startup snapshot, never refreshed from later implementation turns."""
+    snapshot = Path(tempfile.mkdtemp(prefix="arcbench-initial-template-"))
+    for relative in sorted(git_files(output_dir)):
+        source = output_dir / relative
+        if (relative.startswith((".arc/", ".runtime/")) or source.name == ".env"
+                or source.name.startswith(".env.") or _raw_requirement(source, requirements_dir)):
+            continue
+        if source.is_file():
+            _copy_file(source, snapshot / relative)
+    tooling = output_dir / "backend/node_modules"
+    if tooling.is_dir():
+        _copy_test_tooling(tooling, snapshot / "backend/node_modules")
+    return snapshot
+
+
+def initial_template_path(workspace: Path) -> Path | None:
+    metadata = workspace / ".runtime/initial-template.json"
+    return Path(json.loads(metadata.read_text())["path"]) if metadata.is_file() else None
+
+
 def prepare_agent_workspace(
     output_dir: Path,
     requirements_dir: Path,
     role: str,
     test_files: set[str],
+    *,
+    initial_template: Path | None = None,
 ) -> Path:
     workspace = Path(tempfile.mkdtemp(prefix=f"arcbench-{role}-"))
     # Do not grant runtime directories which contain the authoritative project.
@@ -173,35 +196,43 @@ def prepare_agent_workspace(
         if output_dir.resolve().is_relative_to(Path(root).resolve()) or requirements_dir.resolve().is_relative_to(Path(root).resolve()):
             raise RuntimeError(f"Authoritative project cannot be inside a sandbox runtime allowlist: {root}")
     if role == "test":
+        initial_template = initial_template or freeze_initial_template(output_dir, requirements_dir)
+        source_dir = initial_template
         paths = {
-            path for path in git_files(output_dir)
+            path.relative_to(source_dir).as_posix() for path in source_dir.rglob("*")
+            if path.is_file()
+        }
+        paths = {
+            path for path in paths
             if path.startswith(".codex/skills/") or path == ".gitignore" or path in test_files
         }
     else:
+        source_dir = output_dir
         paths = git_files(output_dir)
     for relative in sorted(paths):
-        source = output_dir / relative
+        source = source_dir / relative
         if source.is_file() and not _raw_requirement(source, requirements_dir):
             _copy_file(source, workspace / relative)
 
     if role == "test":
         backend = workspace / "backend"
         backend.mkdir(exist_ok=True)
-        (backend / "package.json").write_text(json.dumps({"private": True, "devDependencies": {"@playwright/test": "^1.57.0"}}) + "\n")
-        (backend / "playwright.config.js").write_text(
-            "const { defineConfig } = require('@playwright/test');\n"
-            "module.exports = defineConfig({testDir:'./test-e2e',testMatch:/.*\\.spec\\.js$/,workers:1});\n"
-        )
+        for relative in ("backend/package.json", "backend/playwright.config.js"):
+            _copy_file(initial_template / relative, workspace / relative)
+        runtime = workspace / ".runtime"
+        runtime.mkdir()
+        (runtime / "template").symlink_to(initial_template, target_is_directory=True)
+        (runtime / "initial-template.json").write_text(json.dumps({"path": str(initial_template)}))
     ignore = workspace / ".gitignore"
     ignore.write_text((ignore.read_text() if ignore.exists() else "") + "\n.runtime/\nbackend/node_modules/\nfrontend/node_modules/\n")
     for relative in ("backend/node_modules", "frontend/node_modules"):
         if role == "test" and relative.startswith("frontend"):
             continue
-        source = output_dir / relative
+        source = source_dir / relative
         if source.is_dir():
             target = workspace / relative
             if role == "test":
-                _copy_test_tooling(source, target)
+                _link_dependency_packages(source, target)
             else:
                 _link_dependency_packages(source, target)
     _initialize_sanitized_git(workspace, output_dir)
@@ -212,7 +243,7 @@ class IsolatedAgent:
     """One persistent Codex thread in a restricted worker process.
 
     The authoritative project is never accessible to the worker. Synchronization
-    is performed by the trusted runner between turns; tests receive no product files.
+    is performed by the trusted runner between turns; tests see only frozen startup code.
     """
 
     def __init__(self, workspace: Path, output_dir: Path, requirements_dir: Path, role: str, test_files: set[str], model: str | None, instructions: str):
@@ -226,12 +257,19 @@ class IsolatedAgent:
         self.commit_message: str | None = None
         self.baseline = self._snapshot()
         self.pending_snapshot: dict[str, str] | None = None
+        self.review_available = role == "implement"
         self.process = subprocess.Popen(
             [sys.executable, "-u", str(Path(__file__).with_name("agent_worker.py"))],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, text=True,
             cwd=workspace, start_new_session=True,
         )
         dependency_roots = [str((output_dir / path).resolve()) for path in ("backend/node_modules", "frontend/node_modules") if (output_dir / path).is_dir() and role != "test"]
+        if role == "test":
+            frozen = initial_template_path(workspace)
+            if frozen is None:
+                self.close()
+                raise RuntimeError("Test agent has no frozen initial template")
+            dependency_roots.append(str(frozen.resolve()))
         browser_cache = Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or str(Path.home() / ".cache/ms-playwright"))
         if role != "test" and browser_cache.is_dir():
             dependency_roots.append(str(browser_cache.resolve()))
@@ -240,7 +278,7 @@ class IsolatedAgent:
                 self.close()
                 raise RuntimeError(f"Unsafe dependency sandbox root contains authoritative files: {root}")
         try:
-            self._request({"action": "start", "workspace": str(workspace), "dependency_roots": dependency_roots, "model": model, "instructions": instructions})
+            self._request({"action": "start", "workspace": str(workspace), "dependency_roots": dependency_roots, "model": model, "instructions": instructions, "role": role})
         except Exception:
             self.close()
             raise
@@ -270,7 +308,8 @@ class IsolatedAgent:
         if self.pending_snapshot is not None:
             raise RuntimeError("Agent has unpromoted changes from an earlier turn")
         old_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.workspace, text=True, capture_output=True, check=True).stdout.strip()
-        result = self._request({"action": "run", "prompt": prompt})
+        result = self._request({"action": "run", "prompt": prompt,
+                                "review_allowed": self.role == "implement" and self.review_available and not self.authorize_commit})
         print(f"[codex][agent-metrics] role={self.role} duration_ms={getattr(result, 'duration_ms', None)} "
               f"usage={json.dumps(getattr(result, 'usage', None))}", flush=True)
         new_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.workspace, text=True, capture_output=True, check=True).stdout.strip()
