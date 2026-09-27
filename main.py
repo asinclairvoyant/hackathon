@@ -702,9 +702,11 @@ def _test_review_prompt(
         The tool permits the current node and completed earlier nodes, never future nodes. Raw
         requirements.yaml is not accessible through shell tools. Do not assume the test is wrong
         merely because it fails or because the implementation agent says so. Compare each suspect
-        assertion with its node's GIVEN -> WHEN -> THEN and seed fixtures. Correct only a proven
-        test defect, preserve one file per scenario and at least one direct `test(...)` per file,
-        and leave unrelated tests unchanged. Do not edit product code or commit.
+        assertion with its node's GIVEN -> WHEN -> THEN and seed fixtures. Running tests is not
+        recommended unless the reports and inspected evidence are insufficient; if needed, treat
+        your own test results as diagnostic, not as a substitute for the runner's gate. Correct
+        only a proven test defect, preserve one file per scenario and at least one direct `test(...)`
+        per file, and leave unrelated tests unchanged. Do not edit product code or commit.
         """
     ).strip()
 

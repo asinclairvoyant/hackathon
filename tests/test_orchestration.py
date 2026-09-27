@@ -300,6 +300,8 @@ class TestReviewScopeTests(unittest.TestCase):
         prompt = main._test_review_prompt(current, ["failure and implementation evidence"])
         self.assertIn("failure and implementation evidence", prompt)
         self.assertIn("read_requirement_node", prompt)
+        self.assertIn("Running tests is not", prompt)
+        self.assertIn("recommended unless the reports and inspected evidence are insufficient", prompt)
         self.assertNotIn("PREVIOUS", prompt)
         self.assertNotIn("previous leaf assertion", prompt)
         self.assertNotIn("handoff", prompt)
