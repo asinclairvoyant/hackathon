@@ -82,7 +82,9 @@ Each implementation attempt must pass:
   Git product diff and each leaf's recorded modified files, plus the transitive prerequisite and
   consumer graph. Missing impact metadata conservatively selects the earlier leaf.
 - Global regression of all completed leaves plus the current leaf on every tenth leaf and on
-  the final leaf. On other leaves this gate is explicitly logged as not scheduled.
+  the final leaf. On other leaves this gate is explicitly logged as not scheduled. Within one
+  attempt, test files already run by the current-leaf or local gate are counted as covered and
+  excluded from later gates, so each test file executes at most once.
 
 Implementation developer, initial-task and repair prompts explicitly forbid changes to
 `backend/playwright.config.js`, `backend/src/database/prepare_e2e.js`,

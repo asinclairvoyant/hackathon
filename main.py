@@ -1685,16 +1685,47 @@ def _run_requirement_gates(
         selected_ids = {item.node_id for item in [*local, *reviewed_modules]}
         local = [item for item in completed_modules if item.node_id in selected_ids]
     global_due = module.index % 10 == 0 or module.index == module.total
-    gates = [("current-leaf", test_specs)]
-    gates.append(("local-regression", [spec for item in local for spec in _scenario_test_specs(item)]))
-    gates.append(("global-regression", [spec for item in [*completed_modules, module] for spec in _scenario_test_specs(item)] if global_due else []))
+    seen_test_files: set[str] = set()
+
+    def remaining_specs(candidates: list[ScenarioTestSpec]) -> list[ScenarioTestSpec]:
+        remaining = []
+        for spec in candidates:
+            if spec.test_file not in seen_test_files:
+                seen_test_files.add(spec.test_file)
+                remaining.append(spec)
+        return remaining
+
+    current_specs = remaining_specs(test_specs)
+    local_candidates = [spec for item in local for spec in _scenario_test_specs(item)]
+    local_specs = remaining_specs(local_candidates)
+    global_candidates = (
+        [spec for item in [*completed_modules, module] for spec in _scenario_test_specs(item)]
+        if global_due else []
+    )
+    global_covered = len({spec.test_file for spec in global_candidates} & seen_test_files)
+    global_specs = remaining_specs(global_candidates)
+    gates = [
+        ("current-leaf", current_specs),
+        ("local-regression", local_specs),
+        ("global-regression", global_specs),
+    ]
     reports = [f"Gate plan: current={module.node_id}, changed_files={sorted(changed_files)}, "
-        f"local={[item.node_id for item in local]}, global_due={global_due}"]
+        f"local={[item.node_id for item in local]}, global_due={global_due}, "
+        f"global_covered_by_earlier_gates={global_covered}"]
     all_passed = True
     for name, specs in gates:
-        print(f"[codex][gate] node={module.node_id} gate={name} files={len(specs)} global_due={global_due}", flush=True)
+        covered = f" covered_by_earlier={global_covered}" if name == "global-regression" and global_due else ""
+        print(f"[codex][gate] node={module.node_id} gate={name} files={len(specs)} "
+              f"global_due={global_due}{covered}", flush=True)
         if not specs:
-            reports.append(f"{name}: {'not scheduled' if name == 'global-regression' else 'no earlier affected leaves'}")
+            if name == "global-regression":
+                detail = (f"already executed in earlier gates ({global_covered} files)" if global_due
+                          else "not scheduled")
+            elif name == "local-regression" and not local_candidates:
+                detail = "no earlier affected leaves"
+            else:
+                detail = "no new files after deduplication"
+            reports.append(f"{name}: {detail}")
             continue
         passed, report = _run_scenario_tests(output_dir, specs)
         reports.append(f"{name}: passed={passed}\n{report}")

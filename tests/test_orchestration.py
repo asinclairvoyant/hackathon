@@ -203,6 +203,7 @@ class RegressionGateTests(unittest.TestCase):
 
     def test_every_tenth_and_final_leaf_require_global_pass(self):
         previous = leaf("PREVIOUS")
+        unselected = leaf("UNSELECTED")
         for index, total, global_expected in ((9, 12, False), (10, 12, True), (12, 12, True)):
             with self.subTest(index=index):
                 current = leaf("CURRENT", ["PREVIOUS"], index, total)
@@ -213,10 +214,54 @@ class RegressionGateTests(unittest.TestCase):
                     return len(calls) < 3, "gate report"
 
                 with patch.object(main, "_working_product_changes", return_value={"app.js"}), patch.object(main, "_run_scenario_tests", side_effect=run_tests):
-                    passed, report = main._run_requirement_gates(Path("/unused"), current, [previous], main._scenario_test_specs(current), "head", {"PREVIOUS": {"app.js"}})
+                    passed, report = main._run_requirement_gates(
+                        Path("/unused"), current, [previous, unselected],
+                        main._scenario_test_specs(current), "head",
+                        {"PREVIOUS": {"app.js"}, "UNSELECTED": {"other.js"}},
+                    )
                 self.assertEqual(len(calls), 3 if global_expected else 2)
                 self.assertEqual(passed, not global_expected)
                 self.assertIn("global-regression", report)
+                self.assertEqual(calls[:2], [
+                    [main._scenario_test_specs(current)[0].scenario_id],
+                    [main._scenario_test_specs(previous)[0].scenario_id],
+                ])
+                if global_expected:
+                    self.assertEqual(calls[2], [main._scenario_test_specs(unselected)[0].scenario_id])
+                self.assertEqual(len({scenario for call in calls for scenario in call}), sum(map(len, calls)))
+
+    def test_scheduled_global_gate_skips_files_already_covered_by_current_and_local(self):
+        previous = leaf("PREVIOUS")
+        current = leaf("CURRENT", ["PREVIOUS"], index=10, total=12)
+        calls = []
+
+        def run_tests(output, specs):
+            calls.append([spec.test_file for spec in specs])
+            return True, "passed"
+
+        with patch.object(main, "_working_product_changes", return_value={"app.js"}), patch.object(main, "_run_scenario_tests", side_effect=run_tests):
+            passed, report = main._run_requirement_gates(
+                Path("/unused"), current, [previous], main._scenario_test_specs(current),
+                "head", {"PREVIOUS": {"app.js"}},
+            )
+        self.assertTrue(passed)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("global-regression: already executed in earlier gates (2 files)", report)
+
+    def test_failed_earlier_gate_still_fails_when_global_files_are_deduplicated(self):
+        previous = leaf("PREVIOUS")
+        current = leaf("CURRENT", ["PREVIOUS"], index=10, total=12)
+        with patch.object(main, "_working_product_changes", return_value={"app.js"}), \
+             patch.object(main, "_run_scenario_tests", side_effect=[
+                 (False, "current failed"), (True, "local passed"),
+             ]) as run_tests:
+            passed, report = main._run_requirement_gates(
+                Path("/unused"), current, [previous], main._scenario_test_specs(current),
+                "head", {"PREVIOUS": {"app.js"}},
+            )
+        self.assertFalse(passed)
+        self.assertEqual(run_tests.call_count, 2)
+        self.assertIn("All required gates passed=False", report)
 
     def test_local_failure_blocks_commit_gate(self):
         a, current = leaf("A"), leaf("CURRENT", ["A"], 2, 5)
