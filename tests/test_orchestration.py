@@ -225,6 +225,70 @@ class RegressionGateTests(unittest.TestCase):
         self.assertFalse(passed)
         self.assertIn("local failed", report)
 
+    def test_reviewed_prior_leaf_runs_even_without_product_file_impact(self):
+        previous = leaf("PREVIOUS")
+        current = leaf("CURRENT", index=2, total=5)
+        calls = []
+
+        def run_tests(output, specs):
+            calls.append([spec.scenario_id for spec in specs])
+            return True, "passed"
+
+        with patch.object(main, "_working_product_changes", return_value=set()), patch.object(main, "_run_scenario_tests", side_effect=run_tests):
+            passed, report = main._run_requirement_gates(
+                Path("/unused"), current, [previous], main._scenario_test_specs(current),
+                "head", {"PREVIOUS": {"unrelated.js"}}, [previous],
+            )
+        self.assertTrue(passed)
+        self.assertEqual(calls, [
+            [spec.scenario_id for spec in main._scenario_test_specs(current)],
+            [spec.scenario_id for spec in main._scenario_test_specs(previous)],
+        ])
+        self.assertIn("local=['PREVIOUS']", report)
+
+
+class TestReviewScopeTests(unittest.TestCase):
+    def test_prompt_contains_failure_but_no_previous_leaf_context(self):
+        previous = leaf("PREVIOUS")
+        current = leaf("CURRENT", index=2, total=5)
+        previous.subtree["scenarios"][0]["steps"][0]["content"] = "previous leaf assertion"
+        prompt = main._test_review_prompt(current, ["failure and implementation evidence"])
+        self.assertIn("failure and implementation evidence", prompt)
+        self.assertIn("read_requirement_node", prompt)
+        self.assertNotIn("PREVIOUS", prompt)
+        self.assertNotIn("previous leaf assertion", prompt)
+        self.assertNotIn("handoff", prompt)
+
+    def test_requirement_reader_payload_excludes_future_leaf(self):
+        previous = leaf("PREVIOUS")
+        current = leaf("CURRENT", index=2, total=3)
+        future = leaf("FUTURE", index=3, total=3)
+        nodes = main._review_requirement_nodes(current, [previous])
+        self.assertEqual(set(nodes), {"PREVIOUS", "CURRENT"})
+        self.assertIn("description PREVIOUS", nodes["PREVIOUS"]["yaml"])
+        self.assertEqual(nodes["PREVIOUS"]["test_files"], [main._scenario_test_specs(previous)[0].test_file])
+        self.assertNotIn(future.node_id, str(nodes))
+
+    def test_scope_allows_prior_and_current_tests_but_not_future_tests(self):
+        previous = main._scenario_test_specs(leaf("PREVIOUS"))[0].test_file
+        current = main._scenario_test_specs(leaf("CURRENT"))[0].test_file
+        future = main._scenario_test_specs(leaf("FUTURE"))[0].test_file
+        before = {previous: "old", current: "old", future: "old"}
+        after = {**before, previous: "fixed", current: "fixed"}
+        main._assert_review_scope(before, after, {previous, current})
+        after[future] = "modified"
+        with self.assertRaisesRegex(RuntimeError, "outside the current or completed leaf"):
+            main._assert_review_scope(before, after, {previous, current})
+
+    def test_final_implementation_prompt_names_reviewed_prior_tests(self):
+        previous = leaf("PREVIOUS")
+        current = leaf("CURRENT")
+        prompt = main._post_review_repair_prompt(
+            "failure", main._scenario_test_specs(current), "corrected old selector", [previous],
+        )
+        self.assertIn(main._scenario_test_specs(previous)[0].test_file, prompt)
+        self.assertIn("corrected old selector", prompt)
+
 
 class KernelIsolationTests(unittest.TestCase):
     def test_all_test_sessions_read_same_startup_snapshot_not_later_product_changes(self):
@@ -426,7 +490,7 @@ class WorkflowTests(unittest.TestCase):
             module = leaf("CURRENT", index=1, total=1)
 
             class Agent:
-                def __init__(self, workspace, output, requirements, role, test_files, model, instructions):
+                def __init__(self, workspace, output, requirements, role, test_files, model, instructions, **kwargs):
                     self.workspace = workspace
                     self.role = role
                     self.output = output
@@ -478,12 +542,12 @@ class WorkflowTests(unittest.TestCase):
         return events, None
 
     def test_first_pass_authorizes_only_after_gate(self):
-        events, error = self.exercise([True, True])
+        events, error = self.exercise([True])
         self.assertIsNone(error)
         self.assertEqual(events, [("test", True), ("implement", False), ("implement", True)])
 
     def test_three_failures_review_then_one_final_implementation(self):
-        events, error = self.exercise([False, False, False, True, True])
+        events, error = self.exercise([False, False, False, True])
         self.assertIsNone(error)
         self.assertEqual(events, [("test", True), ("implement", False), ("implement", False),
             ("implement", False), ("test-review", False), ("refresh", False), ("implement", False), ("implement", True)])
@@ -495,13 +559,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn(("implement", True), events)
 
     def test_tool_request_before_first_gate_reviews_then_one_final_attempt(self):
-        events, error = self.exercise([True, True], request_on_attempt=1)
+        events, error = self.exercise([True], request_on_attempt=1)
         self.assertIsNone(error)
         self.assertEqual(events, [("test", True), ("implement", False), ("test-review", False),
                                   ("refresh", False), ("implement", False), ("implement", True)])
 
     def test_tool_request_after_one_failed_gate_skips_remaining_normal_attempts(self):
-        events, error = self.exercise([False, True, True], request_on_attempt=2)
+        events, error = self.exercise([False, True], request_on_attempt=2)
         self.assertIsNone(error)
         self.assertEqual(events.count(("implement", False)), 3)
         self.assertEqual(events.count(("test-review", False)), 1)
@@ -519,14 +583,16 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(events.count(("implement", False)), 2)
 
     def test_third_attempt_request_still_has_only_one_final_attempt(self):
-        events, error = self.exercise([False, False, True, True], request_on_attempt=3)
+        events, error = self.exercise([False, False, True], request_on_attempt=3)
         self.assertIsNone(error)
         self.assertEqual(events.count(("implement", False)), 4)
         self.assertEqual(events.count(("test-review", False)), 1)
 
 
 class PipelinedWorkflowTests(unittest.TestCase):
-    def exercise(self, *, late_tests=False, implementation_error=False, test_error=False, gate_failures=0, request_review=False):
+    def exercise(self, *, late_tests=False, implementation_error=False, test_error=False,
+                 gate_failures=0, request_review=False, request_review_on="A",
+                 review_changes_previous=False):
         events = []
         next_started, next_generated = threading.Event(), threading.Event()
         implement_started, release_tests = threading.Event(), threading.Event()
@@ -550,15 +616,22 @@ class PipelinedWorkflowTests(unittest.TestCase):
                 return workspace
 
             class Agent:
-                def __init__(self, workspace, output, requirements, role, test_files, model, instructions):
+                def __init__(self, workspace, output, requirements, role, test_files, model, instructions, **kwargs):
                     self.workspace, self.output, self.role, self.test_files = workspace, output, role, test_files
-                    self.node = next(module.node_id for module in modules if {spec.test_file for spec in main._scenario_test_specs(module)} == test_files)
+                    self.node = next(
+                        module.node_id for module in reversed(modules)
+                        if {spec.test_file for spec in main._scenario_test_specs(module)} <= test_files
+                    )
+                    if role == "test-review":
+                        events.append(("review_nodes", self.node, set(kwargs["requirement_nodes"])))
                     self.authorize_commit, self.commit_message = role == "test", None
                     self.review_available = role == "implement"
                     self.attempts = 0
 
                 def run(self, prompt, *, sync=True):
                     events.append(("run", self.role, self.node, self.authorize_commit))
+                    if self.role == "test-review":
+                        events.append(("review_prompt", self.node, prompt))
                     if self.role == "test":
                         if self.node == "B":
                             next_started.set()
@@ -587,10 +660,13 @@ class PipelinedWorkflowTests(unittest.TestCase):
                             raise RuntimeError("Next tests did not complete during implementation")
                     if self.role == "implement" and self.authorize_commit:
                         self.commit_message = f"implement {self.node}"
+                    if self.role == "test-review" and self.node == "B" and review_changes_previous:
+                        previous = self.output / main._scenario_test_specs(next(item for item in modules if item.node_id == "A"))[0].test_file
+                        previous.write_text(previous.read_text() + "// reviewed previous leaf\n")
                     review_request = None
                     if self.role == "implement" and not self.authorize_commit:
                         self.attempts += 1
-                        if request_review and self.node == "A" and self.attempts == 1:
+                        if request_review and self.node == request_review_on and self.attempts == 1:
                             review_request = {"reason": "Wrong URL", "evidence": ["config uses 3000"]}
                     return SimpleNamespace(error=None, test_review_request=review_request)
 
@@ -632,14 +708,22 @@ class PipelinedWorkflowTests(unittest.TestCase):
                 gate_counts[module.node_id] = count
                 passed = module.node_id != "A" or count > gate_failures
                 events.append(("gate", module.node_id, count, passed))
+                if len(args) == 5:
+                    events.append(("gate_reviewed", module.node_id, [item.node_id for item in args[4]]))
                 return passed, "gate report"
+
+            def workspace_hashes(output_dir):
+                return {
+                    path.relative_to(output_dir).as_posix(): path.read_text()
+                    for path in output_dir.rglob("*.spec.js")
+                }
 
             with patch.object(main, "_prepare_checkpoint_repo"), patch.object(main, "_ensure_dependencies", return_value=set()), patch.object(main, "_ensure_playwright_browser"), \
                 patch.object(main, "freeze_initial_template", return_value=root), \
                 patch.object(main, "_head", side_effect=lambda *args: head[0]), patch.object(main, "_git_handoff", side_effect=lambda *args: head[0]), \
                 patch.object(main, "prepare_agent_workspace", side_effect=prepare), patch.object(main, "IsolatedAgent", Agent), \
                 patch.object(main, "_validate_playwright_discovery"), patch.object(main, "_assert_test_phase_scope"), \
-                patch.object(main, "_run_checkpoint", side_effect=checkpoint), patch.object(main, "_workspace_hashes", return_value={}), \
+                patch.object(main, "_run_checkpoint", side_effect=checkpoint), patch.object(main, "_workspace_hashes", side_effect=workspace_hashes), \
                 patch.object(main, "_working_product_changes", return_value={"app.js"}), patch.object(main, "_run_requirement_gates", side_effect=gates), \
                 patch.object(main, "_log_test_attempt_failure"), \
                 patch.object(main, "_log_failure") as failure_log, patch.object(main, "_emit_runtime_signal"):
@@ -697,6 +781,17 @@ class PipelinedWorkflowTests(unittest.TestCase):
         self.assertEqual(events.count(("generated", "B")), 1)
         self.assertIn(("promote", "B", "implement A"), events)
         self.assertFalse(any(event[0] == "abort" for event in events))
+
+    def test_review_of_second_leaf_can_change_first_leaf_and_forces_regression(self):
+        events, error, _ = self.exercise(
+            request_review=True, request_review_on="B", review_changes_previous=True,
+        )
+        self.assertIsNone(error)
+        self.assertIn(("run", "test-review", "B", False), events)
+        self.assertIn(("review_nodes", "B", {"A", "B"}), events)
+        review_prompt = next(event[2] for event in events if event[:2] == ("review_prompt", "B"))
+        self.assertNotIn("description A", review_prompt)
+        self.assertEqual(events.count(("gate_reviewed", "B", ["A"])), 1)
 
     def test_final_fourth_gate_failure_never_promotes_prefetched_tests(self):
         events, error, _ = self.exercise(gate_failures=4)

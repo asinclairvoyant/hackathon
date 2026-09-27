@@ -93,15 +93,21 @@ Before review, the implementation agent can call the native Codex dynamic tool
 scenario or runtime contract. The worker interrupts the implementation turn and returns the request
 to the runner; requesting review cannot authorize test edits or a commit. Alternatively, after
 three failed implementation gates the runner triggers review automatically. Each leaf has exactly
-one review regardless of the trigger. An independent review session may correct only the current
-leaf's tests. Scope, structure and discovery are revalidated, then the original implement session
+one review regardless of the trigger. An independent review session may correct the current
+leaf's tests and tests for previously completed leaves. Its initial prompt contains failure
+reports and any implementation-agent review reason, but no earlier-leaf YAML or test mapping.
+It selects relevant test files in its isolated workspace and calls `read_requirement_node` to
+read authoritative YAML for selected current or completed leaves; the tool cannot return future
+leaves. Future-leaf tests and test infrastructure remain protected. The reviewer logs changed
+test paths. Scope, structure and discovery are revalidated, and any changed earlier leaf is
+forced into the final implementation gate, then the original implement session
 receives exactly ONE final attempt, even if review changes nothing. This is attempt 2, 3 or 4 when
 review is requested during attempt 1, 2 or 3 respectively; automatic review still yields attempt 4.
 Further review requests are denied, and another failure ends the run. Accepted handoffs never
 trigger connection recovery that resumes implementation before review. Reviewer findings are
 included in the final implementation prompt. Only after all required
 gates pass is the implementation commit authorized; content changes during authorization are
-rejected, and the required gates run again before the authoritative checkpoint is created.
+rejected. There is no post-commit test run.
 
 Failures are printed to standard error with node, phase, stage, and exception type. The runner also
 emits best-effort ARC runtime events (`test-failed`, `implement-failed`, or `run-failed`) and requests

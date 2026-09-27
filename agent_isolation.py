@@ -246,7 +246,7 @@ class IsolatedAgent:
     is performed by the trusted runner between turns; tests see only frozen startup code.
     """
 
-    def __init__(self, workspace: Path, output_dir: Path, requirements_dir: Path, role: str, test_files: set[str], model: str | None, instructions: str):
+    def __init__(self, workspace: Path, output_dir: Path, requirements_dir: Path, role: str, test_files: set[str], model: str | None, instructions: str, *, requirement_nodes: dict[str, dict[str, object]] | None = None):
         self.workspace = workspace
         self.output_dir = output_dir
         self.requirements_dir = requirements_dir
@@ -278,7 +278,9 @@ class IsolatedAgent:
                 self.close()
                 raise RuntimeError(f"Unsafe dependency sandbox root contains authoritative files: {root}")
         try:
-            self._request({"action": "start", "workspace": str(workspace), "dependency_roots": dependency_roots, "model": model, "instructions": instructions, "role": role})
+            self._request({"action": "start", "workspace": str(workspace), "dependency_roots": dependency_roots,
+                           "model": model, "instructions": instructions, "role": role,
+                           "requirement_nodes": requirement_nodes if role == "test-review" else None})
         except Exception:
             self.close()
             raise

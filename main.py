@@ -420,16 +420,21 @@ def _test_review_developer_instructions(skills_dir: Path) -> str:
         f"""
         You are an independent test-review agent for one ARC-Bench requirement leaf. You are
         invoked after an implementation agent's explicit review request or three failed gates.
-        Determine whether the current
+        Determine whether the current or a previously completed
         leaf's acceptance tests faithfully encode the supplied scenarios, seed fixtures, and
         observable product behavior. A failing test is not automatically a bad test.
 
         {_shared_developer_instructions(skills_dir)}
 
-        You may edit only the exact current-leaf `.spec.js` paths listed in the request, and only
+        For this review only, the shared one-leaf work limit is extended to the exact
+        current and previously completed leaf test files returned by read_requirement_node.
+        The shared note about requirement YAML appearing in the initial prompt does not apply:
+        use that tool to read only the nodes needed for this review.
+        You may edit only the exact current-leaf or previously completed leaf `.spec.js` paths
+        returned by that tool, and only
         when you can explain a concrete contradiction in the test's setup, operation, or expected
         result. Do not edit product code, package manifests, lockfiles, Playwright configuration,
-        database helpers, tests for another leaf, skills, or traceability. Do not install packages,
+        database helpers, tests for future leaves, skills, or traceability. Do not install packages,
         run checkpoint/runtime-signal skills, or create a git commit. If the tests are valid, leave
         every file unchanged. Finish with a concise review explaining each test change, or why no
         change was warranted.
@@ -468,6 +473,25 @@ def _requirements_yaml(
         sort_keys=False,
     ).strip()
     return context_yaml, current_yaml
+
+
+def _review_requirement_nodes(
+    module: RequirementModule,
+    completed_modules: list[RequirementModule],
+) -> dict[str, dict[str, Any]]:
+    return {
+        item.node_id: {
+            "name": item.name,
+            "yaml": yaml.safe_dump(_requirement_record(item), allow_unicode=True, sort_keys=False).strip(),
+            "test_files": [spec.test_file for spec in _scenario_test_specs(item)],
+            "scenario_tests": [
+                {"scenario_id": spec.scenario_id, "scenario_name": spec.scenario_name,
+                 "test_file": spec.test_file}
+                for spec in _scenario_test_specs(item)
+            ],
+        }
+        for item in [*completed_modules, module]
+    }
 
 
 def _safe_identifier(value: str) -> str:
@@ -654,59 +678,33 @@ def _test_prompt(
 
 def _test_review_prompt(
     module: RequirementModule,
-    completed_modules: list[RequirementModule],
-    git_handoff: str,
-    test_specs: list[ScenarioTestSpec],
     failure_reports: list[str],
 ) -> str:
-    context_yaml, current_yaml = _requirements_yaml(module, completed_modules)
-    mappings = [
-        {
-            "scenario_id": spec.scenario_id,
-            "scenario_name": spec.scenario_name,
-            "test_file": spec.test_file,
-        }
-        for spec in test_specs
-    ]
     reports = "\n\n".join(
         f"Attempt {index}:\n{report}" for index, report in enumerate(failure_reports, start=1)
     )
     return textwrap.dedent(
         f"""
-        Review the acceptance tests for {module.node_id} - {module.name}. Review was triggered
-        by an explicit implementation-agent request or three failed implementation gates.
+        Review the acceptance tests implicated by the failure of current leaf {module.node_id}.
+        This review was triggered by an implementation-agent request or three failed gates.
 
-        Git handoff (the workspace intentionally contains uncommitted implementation work):
-        ```text
-        {git_handoff}
-        ```
-
-        Ancestors and transitive prerequisite nodes (scenarios and children removed):
-        ```yaml
-        {context_yaml}
-        ```
-
-        Current leaf requirement and scenarios (authoritative):
-        ```yaml
-        {current_yaml}
-        ```
-
-        Exact scenario/test mapping and the only files you may edit:
-        ```yaml
-        {yaml.safe_dump(mappings, allow_unicode=True, sort_keys=False).strip()}
-        ```
-
-        Runner failure reports:
+        Runner failure reports, including the implementation agent's reason and evidence if it
+        requested review (treat its allegation as unverified):
         ```text
         {reports[-24000:]}
         ```
 
-        First run `git status --short` and `git log -5 --oneline`. Inspect the current tests,
-        relevant seed fixtures, and product behavior. For every questionable assertion, explicitly
-        reason through GIVEN state -> WHEN operation -> THEN expected state. Correct only tests
-        whose expected result or setup conflicts with the authoritative scenario or deterministic
-        fixtures. Preserve the one-file-per-scenario mapping and at least one direct `test(...)` per
-        file. Do not touch any other file and do not commit.
+        Workflow: start with the reports and any implementation-agent reason. Decide which node
+        and test file could explain each failure. Use normal read-only tool calls to inspect only
+        the relevant test code, fixtures, and product behavior in this isolated workspace. Use
+        read_requirement_node(node_id) to fetch authoritative YAML for each selected node; call
+        read_requirement_node without node_id only if you need the authorized node/test-file index.
+        The tool permits the current node and completed earlier nodes, never future nodes. Raw
+        requirements.yaml is not accessible through shell tools. Do not assume the test is wrong
+        merely because it fails or because the implementation agent says so. Compare each suspect
+        assertion with its node's GIVEN -> WHEN -> THEN and seed fixtures. Correct only a proven
+        test defect, preserve one file per scenario and at least one direct `test(...)` per file,
+        and leave unrelated tests unchanged. Do not edit product code or commit.
         """
     ).strip()
 
@@ -1082,7 +1080,7 @@ def _assert_review_scope(
     unexpected = changed - allowed_test_files
     if unexpected:
         raise RuntimeError(
-            "Test-review agent modified files outside the current leaf test scope: "
+            "Test-review agent modified files outside the current or completed leaf test scope: "
             f"{sorted(unexpected)}"
         )
 
@@ -1559,8 +1557,16 @@ def _repair_prompt(test_report: str, test_specs: list[ScenarioTestSpec]) -> str:
     ).strip()
 
 
-def _post_review_repair_prompt(test_report: str, test_specs: list[ScenarioTestSpec], review_feedback: str = "") -> str:
+def _post_review_repair_prompt(
+    test_report: str,
+    test_specs: list[ScenarioTestSpec],
+    review_feedback: str = "",
+    reviewed_modules: list[RequirementModule] | None = None,
+) -> str:
     protected = ", ".join(spec.test_file for spec in test_specs)
+    reviewed_prior = ", ".join(
+        spec.test_file for item in (reviewed_modules or []) for spec in _scenario_test_specs(item)
+    ) or "(none)"
     return textwrap.dedent(
         f"""
         An independent test-review agent has now assessed the current leaf tests, either at your
@@ -1580,6 +1586,8 @@ def _post_review_repair_prompt(test_report: str, test_specs: list[ScenarioTestSp
         ```
 
         Re-read the current tests on disk and fix product implementation until every case passes.
+        Previously completed leaves whose tests were changed by review must also pass:
+        {reviewed_prior}
         The reviewed tests are protected: {protected}
         Do not edit tests or test infrastructure and do not commit. Leave the corrected product
         implementation uncommitted for the runner's final verification.
@@ -1669,9 +1677,13 @@ def _run_requirement_gates(
     test_specs: list[ScenarioTestSpec],
     implementation_start_head: str,
     impact_files: dict[str, set[str]],
+    reviewed_modules: list[RequirementModule] | None = None,
 ) -> tuple[bool, str]:
     changed_files = _working_product_changes(output_dir, implementation_start_head)
     local = _select_local_regression(module, completed_modules, changed_files, impact_files)
+    if reviewed_modules:
+        selected_ids = {item.node_id for item in [*local, *reviewed_modules]}
+        local = [item for item in completed_modules if item.node_id in selected_ids]
     global_due = module.index % 10 == 0 or module.index == module.total
     gates = [("current-leaf", test_specs)]
     gates.append(("local-regression", [spec for item in local for spec in _scenario_test_specs(item)]))
@@ -2013,6 +2025,7 @@ def implement_modules(
             failure_reports: list[str] = []
             tests_passed = False
             review_request = None
+            reviewed_modules: list[RequirementModule] = []
             for attempt in range(1, max_attempts + 1):
                 if attempt == 1:
                     prompt = _module_prompt(
@@ -2096,13 +2109,18 @@ def implement_modules(
                     node_id=module.node_id,
                     phase="test",
                 )
-                review_allowed_files = {spec.test_file for spec in test_specs}
+                review_allowed_files = {
+                    spec.test_file
+                    for item in [*completed_modules, module]
+                    for spec in _scenario_test_specs(item)
+                }
                 review_before = _workspace_hashes(output_dir)
-                review_workspace = prepare_agent_workspace(output_dir, requirements_dir, "test-review", allowed_test_files)
+                review_workspace = prepare_agent_workspace(output_dir, requirements_dir, "test-review", review_allowed_files)
                 review_skills = review_workspace / ".codex" / "skills"
                 review_thread = IsolatedAgent(
-                    review_workspace, output_dir, requirements_dir, "test-review", allowed_test_files,
+                    review_workspace, output_dir, requirements_dir, "test-review", review_allowed_files,
                     model, _test_review_developer_instructions(review_skills),
+                    requirement_nodes=_review_requirement_nodes(module, completed_modules),
                 )
                 agents.callback(review_thread.close)
                 _set_failure_context(
@@ -2111,13 +2129,7 @@ def implement_modules(
                     phase="test",
                 )
                 review_result = review_thread.run(
-                    _test_review_prompt(
-                        module,
-                        completed_modules,
-                        _git_handoff(output_dir),
-                        test_specs,
-                        failure_reports,
-                    )
+                    _test_review_prompt(module, failure_reports)
                 )
                 if getattr(review_result, "error", None) is not None:
                     raise RuntimeError(
@@ -2141,6 +2153,22 @@ def implement_modules(
                 )
                 _validate_scenario_tests(output_dir, module, test_specs)
                 _validate_playwright_discovery(output_dir, test_specs)
+                reviewed_paths = {
+                    path for path in review_allowed_files
+                    if review_before.get(path, "<absent>") != review_after.get(path, "<absent>")
+                }
+                print(
+                    f"[codex][test-review] node={module.node_id} changed_tests={sorted(reviewed_paths)}",
+                    flush=True,
+                )
+                reviewed_modules = [
+                    item for item in completed_modules
+                    if reviewed_paths & {spec.test_file for spec in _scenario_test_specs(item)}
+                ]
+                for reviewed_module in reviewed_modules:
+                    reviewed_specs = _scenario_test_specs(reviewed_module)
+                    _validate_scenario_tests(output_dir, reviewed_module, reviewed_specs)
+                    _validate_playwright_discovery(output_dir, reviewed_specs)
                 protected_hashes = _test_file_hashes(output_dir, test_specs)
                 protected_infrastructure = _protected_test_infrastructure_hashes(output_dir)
                 implementation_thread.refresh()
@@ -2157,7 +2185,11 @@ def implement_modules(
                     phase="implement",
                 )
                 result = implementation_thread.run(
-                    _post_review_repair_prompt(test_report, test_specs, getattr(review_result, "final_response", "") or "")
+                    _post_review_repair_prompt(
+                        test_report, test_specs,
+                        getattr(review_result, "final_response", "") or "",
+                        reviewed_modules,
+                    )
                 )
                 if getattr(result, "error", None) is not None:
                     raise RuntimeError(
@@ -2183,7 +2215,7 @@ def implement_modules(
                 _ensure_dependencies(output_dir)
                 tests_passed, test_report = _run_requirement_gates(
                     output_dir, module, completed_modules, test_specs,
-                    implementation_start_head, impact_files,
+                    implementation_start_head, impact_files, reviewed_modules,
                 )
                 if not tests_passed:
                     _log_test_attempt_failure(
@@ -2226,20 +2258,6 @@ def implement_modules(
             if _test_file_hashes(output_dir, test_specs) != protected_hashes:
                 raise RuntimeError(f"Protected tests changed during commit for {module.node_id}")
             _assert_protected_test_infrastructure(output_dir, protected_infrastructure)
-            _set_failure_context(
-                stage="post_commit_test_gate",
-                node_id=module.node_id,
-                phase="implement",
-            )
-            passed_after_commit, final_report = _run_requirement_gates(
-                output_dir, module, completed_modules, test_specs,
-                implementation_start_head, impact_files,
-            )
-            if not passed_after_commit:
-                raise RuntimeError(
-                    f"Scenario tests stopped passing during commit for {module.node_id}:\n{final_report}"
-                )
-
             _set_failure_context(
                 stage="implementation_checkpoint",
                 node_id=module.node_id,
