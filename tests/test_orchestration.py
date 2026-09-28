@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import io
 import os
 import subprocess
 import sys
@@ -263,6 +264,30 @@ class RegressionGateTests(unittest.TestCase):
         self.assertEqual(run_tests.call_count, 2)
         self.assertIn("All required gates passed=False", report)
 
+    def test_review_collects_every_failed_case_from_current_local_and_global(self):
+        local = leaf("LOCAL")
+        global_only = leaf("GLOBAL")
+        current = leaf("CURRENT", index=10, total=12)
+        details = []
+
+        def run_tests(output, specs, review_details=None):
+            self.assertIsNotNone(review_details)
+            for spec in specs:
+                review_details.append(f"FILE: {spec.test_file}\nERROR STACK 1:\nfailed")
+            return False, "bounded implementation report"
+
+        with patch.object(main, "_working_product_changes", return_value={"changed.js"}), \
+             patch.object(main, "_run_scenario_tests", side_effect=run_tests):
+            passed, _ = main._run_requirement_gates(
+                Path("/unused"), current, [local, global_only], main._scenario_test_specs(current),
+                "head", {"LOCAL": {"changed.js"}, "GLOBAL": {"other.js"}}, None, details,
+            )
+        self.assertFalse(passed)
+        self.assertEqual(len(details), 3)
+        self.assertTrue(details[0].startswith("GATE: current-leaf\nFILE:"))
+        self.assertTrue(details[1].startswith("GATE: local-regression\nFILE:"))
+        self.assertTrue(details[2].startswith("GATE: global-regression\nFILE:"))
+
     def test_local_failure_blocks_commit_gate(self):
         a, current = leaf("A"), leaf("CURRENT", ["A"], 2, 5)
         with patch.object(main, "_working_product_changes", return_value=set()), patch.object(main, "_run_scenario_tests", side_effect=[(True, "current passed"), (False, "local failed")]):
@@ -306,6 +331,16 @@ class TestReviewScopeTests(unittest.TestCase):
         self.assertNotIn("previous leaf assertion", prompt)
         self.assertNotIn("handoff", prompt)
 
+    def test_reviewer_prompt_keeps_long_latest_failure_without_truncation(self):
+        long_stack = "start-" + "x" * 30000 + "-end"
+        prompt = main._test_review_prompt(
+            leaf("CURRENT"), [f"FILE: current.spec.js\nERROR STACK 1:\n{long_stack}"],
+            {"reason": "bad selector", "evidence": ["label mismatch"]},
+        )
+        self.assertIn(long_stack, prompt)
+        self.assertIn("bad selector", prompt)
+        self.assertNotIn("Attempt 1", prompt)
+
     def test_requirement_reader_payload_excludes_future_leaf(self):
         previous = leaf("PREVIOUS")
         current = leaf("CURRENT", index=2, total=3)
@@ -335,6 +370,104 @@ class TestReviewScopeTests(unittest.TestCase):
         )
         self.assertIn(main._scenario_test_specs(previous)[0].test_file, prompt)
         self.assertIn("corrected old selector", prompt)
+
+
+class PlaywrightFailureDetailTests(unittest.TestCase):
+    def test_retry_stacks_are_taken_latest_first(self):
+        record = {"results": [
+            {"status": "failed", "errors": [{"stack": "earlier retry stack"}]},
+            {"status": "failed", "errors": [{"stack": "latest retry stack"}]},
+        ]}
+        self.assertEqual(main._playwright_error_stacks(record), [
+            "latest retry stack", "earlier retry stack",
+        ])
+
+    def test_case_detail_uses_original_file_and_only_first_two_complete_stacks(self):
+        first = "first-" + "a" * 12000
+        second = "second-" + "b" * 15000
+        record = {"results": [{"status": "failed", "errors": [
+            {"stack": first}, {"stack": second}, {"stack": "third stack"},
+        ]}]}
+        detail = main._playwright_failed_case_detail(
+            "backend/test-e2e/requirements/old/case.spec.js", "login case", "failed", record,
+        )
+        self.assertIn("FILE: backend/test-e2e/requirements/old/case.spec.js", detail)
+        self.assertIn("TEST: login case", detail)
+        self.assertIn(f"ERROR STACK 1:\n{first}", detail)
+        self.assertIn(f"ERROR STACK 2:\n{second}", detail)
+        self.assertNotIn("third stack", detail)
+
+    def test_case_with_one_error_does_not_invent_second_stack(self):
+        record = {"results": [{"status": "failed", "errors": [{"message": "locator missing"}]}]}
+        detail = main._playwright_failed_case_detail("one.spec.js", "case", "failed", record)
+        self.assertIn("ERROR STACK 1:\nlocator missing", detail)
+        self.assertNotIn("ERROR STACK 2", detail)
+
+    def test_batch_collector_maps_wrapper_back_to_source_and_keeps_two_stacks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            spec = main.ScenarioTestSpec(
+                "REQ-SCN-1", "case", "backend/test-e2e/requirements/req/scenario.spec.js",
+            )
+            source = output / spec.test_file
+            source.parent.mkdir(parents=True)
+            source.write_text("const {test}=require('@playwright/test'); test('case',()=>{});\n")
+            (output / "frontend").mkdir()
+            calls = []
+
+            def captured(command, **kwargs):
+                calls.append(command)
+                if len(calls) == 1:
+                    return subprocess.CompletedProcess(command, 0, "", ""), None
+                if len(calls) == 2:
+                    listed = {"suites": [{"file": spec.test_file, "specs": [
+                        {"file": spec.test_file, "line": 1, "title": "case"},
+                    ]}]}
+                    return subprocess.CompletedProcess(command, 0, json.dumps(listed), ""), None
+                wrapper = command[-1]
+                payload = {"suites": [{"file": wrapper, "specs": [{"file": wrapper,
+                    "title": "bad locator", "tests": [{"expectedStatus": "passed", "results": [{
+                        "status": "failed", "errors": [
+                            {"stack": "first stack"}, {"stack": "second stack"},
+                            {"stack": "third stack"},
+                        ],
+                    }]}]}]}], "stats": {"unexpected": 1}}
+                return subprocess.CompletedProcess(command, 1, json.dumps(payload), ""), None
+
+            class Server:
+                def __init__(self):
+                    self.stopped = False
+
+                def poll(self):
+                    return 0 if self.stopped else None
+
+                def terminate(self):
+                    self.stopped = True
+
+                def wait(self, timeout=None):
+                    return 0
+
+            class Response(io.BytesIO):
+                status = 200
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    self.close()
+
+            review_details = []
+            with patch.object(main, "_run_captured", side_effect=captured), \
+                 patch.object(main.subprocess, "Popen", return_value=Server()), \
+                 patch.object(main.urllib.request, "urlopen", side_effect=lambda *args, **kwargs: Response(b'{"arcbench_e2e":true}')):
+                passed, _ = main._run_scenario_tests(output, [spec], review_details)
+            self.assertFalse(passed)
+            self.assertEqual(len(review_details), 1)
+            self.assertIn(f"FILE: {spec.test_file}", review_details[0])
+            self.assertIn("first stack", review_details[0])
+            self.assertIn("second stack", review_details[0])
+            self.assertNotIn("third stack", review_details[0])
+            self.assertFalse(list(source.parent.glob("arcbench_batch_*.spec.js")))
 
 
 class KernelIsolationTests(unittest.TestCase):
@@ -532,6 +665,18 @@ class KernelIsolationTests(unittest.TestCase):
 class WorkflowTests(unittest.TestCase):
     def exercise(self, gate_results: list[bool], *, request_on_attempt: int | None = None, request_again=False):
         events: list[tuple[str, bool]] = []
+        self.review_prompts = []
+        gate_outcomes = iter(gate_results)
+        gate_count = 0
+
+        def gates(*args):
+            nonlocal gate_count
+            gate_count += 1
+            okay = next(gate_outcomes)
+            if not okay and len(args) == 8:
+                args[-1].append(f"latest-error-{gate_count}")
+            return okay, "gate report"
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             module = leaf("CURRENT", index=1, total=1)
@@ -549,6 +694,8 @@ class WorkflowTests(unittest.TestCase):
 
                 def run(self, prompt, *, sync=True):
                     events.append((self.role, self.authorize_commit))
+                    if self.role == "test-review":
+                        self_outer.review_prompts.append(prompt)
                     if self.role == "test":
                         for path in self.test_files:
                             target = self.output / path
@@ -573,6 +720,7 @@ class WorkflowTests(unittest.TestCase):
                 def refresh(self):
                     events.append(("refresh", False))
 
+            self_outer = self
             with patch.object(main, "_prepare_checkpoint_repo"), patch.object(main, "_ensure_dependencies", return_value=set()), patch.object(main, "_ensure_playwright_browser"), \
                 patch.object(main, "freeze_initial_template", return_value=root), \
                 patch.object(main, "_head", return_value="baseline"), patch.object(main, "_git_handoff", return_value="handoff"), \
@@ -580,7 +728,7 @@ class WorkflowTests(unittest.TestCase):
                 patch.object(main, "_validate_playwright_discovery"), patch.object(main, "_assert_test_phase_scope"), \
                 patch.object(main, "_run_checkpoint", return_value={"head": "baseline", "status": "", "committed": True}), \
                 patch.object(main, "_workspace_hashes", return_value={}), patch.object(main, "_working_product_changes", return_value={"app.js"}), \
-                patch.object(main, "_run_requirement_gates", side_effect=[(okay, "gate report") for okay in gate_results]), \
+                patch.object(main, "_run_requirement_gates", side_effect=gates), \
                 patch.object(main, "_log_test_attempt_failure"), patch.object(main, "_emit_runtime_signal"):
                 try:
                     main.implement_modules(root / "requirements", root, [module], root / "skills")
@@ -598,6 +746,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual(events, [("test", True), ("implement", False), ("implement", False),
             ("implement", False), ("test-review", False), ("refresh", False), ("implement", False), ("implement", True)])
+        self.assertIn("latest-error-3", self.review_prompts[0])
+        self.assertNotIn("latest-error-1", self.review_prompts[0])
+        self.assertNotIn("latest-error-2", self.review_prompts[0])
 
     def test_fourth_failure_never_authorizes_commit(self):
         events, error = self.exercise([False, False, False, False])
@@ -610,12 +761,16 @@ class WorkflowTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual(events, [("test", True), ("implement", False), ("test-review", False),
                                   ("refresh", False), ("implement", False), ("implement", True)])
+        self.assertNotIn("Latest runner failure", self.review_prompts[0])
+        self.assertIn("Test hardcodes the wrong port", self.review_prompts[0])
 
     def test_tool_request_after_one_failed_gate_skips_remaining_normal_attempts(self):
         events, error = self.exercise([False, True], request_on_attempt=2)
         self.assertIsNone(error)
         self.assertEqual(events.count(("implement", False)), 3)
         self.assertEqual(events.count(("test-review", False)), 1)
+        self.assertIn("latest-error-1", self.review_prompts[0])
+        self.assertIn("Test hardcodes the wrong port", self.review_prompts[0])
 
     def test_tool_requested_review_final_failure_exits_without_extra_attempts(self):
         events, error = self.exercise([False], request_on_attempt=1)

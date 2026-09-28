@@ -96,8 +96,12 @@ scenario or runtime contract. The worker interrupts the implementation turn and 
 to the runner; requesting review cannot authorize test edits or a commit. Alternatively, after
 three failed implementation gates the runner triggers review automatically. Each leaf has exactly
 one review regardless of the trigger. An independent review session may correct the current
-leaf's tests and tests for previously completed leaves. Its initial prompt contains failure
-reports and any implementation-agent review reason, but no earlier-leaf YAML or test mapping.
+leaf's tests and tests for previously completed leaves. Its initial prompt contains only the
+latest failed gate attempt and any implementation-agent review reason; if review is requested
+before a gate fails, there is no runner error report. Every failed Playwright case in that attempt
+is identified by its original test file and up to two available, untruncated error stacks,
+including failures from local or global regression. The prompt contains no earlier-leaf YAML or
+test mapping.
 It selects relevant test files in its isolated workspace and calls `read_requirement_node` to
 read authoritative YAML for selected current or completed leaves; the tool cannot return future
 leaves. Future-leaf tests and test infrastructure remain protected. The reviewer logs changed

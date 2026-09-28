@@ -678,20 +678,30 @@ def _test_prompt(
 
 def _test_review_prompt(
     module: RequirementModule,
-    failure_reports: list[str],
+    latest_failure_details: list[str],
+    review_request: dict[str, Any] | None = None,
 ) -> str:
-    reports = "\n\n".join(
-        f"Attempt {index}:\n{report}" for index, report in enumerate(failure_reports, start=1)
+    latest_failure = "\n\n".join(latest_failure_details)
+    failure_section = (
+        "Latest runner failure only, across every failed current-leaf and regression case in that\n"
+        "attempt. Each failed case identifies its source file and up to two Playwright error stacks:\n"
+        f"```text\n{latest_failure}\n```"
+        if latest_failure else ""
+    )
+    request_details = (
+        json.dumps(review_request, ensure_ascii=False, indent=2)
+        if review_request is not None else "(No implementation-agent review request.)"
     )
     return textwrap.dedent(
         f"""
         Review the acceptance tests implicated by the failure of current leaf {module.node_id}.
         This review was triggered by an implementation-agent request or three failed gates.
 
-        Runner failure reports, including the implementation agent's reason and evidence if it
-        requested review (treat its allegation as unverified):
-        ```text
-        {reports[-24000:]}
+        {failure_section}
+
+        Implementation-agent review request, if any (treat its reason and evidence as unverified):
+        ```json
+        {request_details}
         ```
 
         Workflow: start with the reports and any implementation-agent reason. Decide which node
@@ -1255,6 +1265,55 @@ def _playwright_test_records(payload: dict[str, Any]) -> list[tuple[str, str, di
     return records
 
 
+def _playwright_error_stacks(test_record: dict[str, Any]) -> list[str]:
+    """Return up to two distinct, untruncated errors from a failed Playwright case."""
+    candidates: list[Any] = []
+    results = [item for item in test_record.get("results", []) if isinstance(item, dict)]
+    for result in reversed(results):
+        errors = result.get("errors")
+        if isinstance(errors, list):
+            candidates.extend(errors)
+        if result.get("error") is not None:
+            candidates.append(result["error"])
+    if isinstance(test_record.get("errors"), list):
+        candidates.extend(test_record["errors"])
+
+    stacks: list[str] = []
+    for error in candidates:
+        if isinstance(error, dict):
+            value = error.get("stack") or error.get("message") or error.get("value")
+        else:
+            value = error
+        if value is None:
+            continue
+        stack = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        if stack and stack not in stacks:
+            stacks.append(stack)
+        if len(stacks) == 2:
+            break
+    return stacks
+
+
+def _playwright_failed_case_detail(
+    source_file: str,
+    title: str,
+    status: str,
+    test_record: dict[str, Any],
+) -> str:
+    lines = [
+        "=== FAILED PLAYWRIGHT CASE ===",
+        f"FILE: {source_file}",
+        f"TEST: {title}",
+        f"STATUS: {status or 'missing'}",
+    ]
+    stacks = _playwright_error_stacks(test_record)
+    if not stacks:
+        lines.append("ERROR STACK: Playwright returned no stack for this case.")
+    for index, stack in enumerate(stacks, start=1):
+        lines.append(f"ERROR STACK {index}:\n{stack}")
+    return "\n".join(lines)
+
+
 def _playwright_cases(payload: dict[str, Any]) -> list[PlaywrightCase]:
     cases: list[PlaywrightCase] = []
 
@@ -1330,11 +1389,17 @@ def _bounded_test_report(parts: list[str]) -> str:
 def _run_scenario_tests(
     output_dir: Path,
     test_specs: list[ScenarioTestSpec],
+    review_details: list[str] | None = None,
 ) -> tuple[bool, str]:
     timeout_seconds = max(1, int(os.environ.get("ARCBENCH_SCENARIO_TEST_TIMEOUT", "120")))
     backend_dir = output_dir / "backend"
     frontend_dir = output_dir / "frontend"
     report_parts: list[str] = []
+
+    def fail_without_cases() -> tuple[bool, str]:
+        if review_details is not None:
+            review_details.append("\n".join(report_parts))
+        return False, _bounded_test_report(report_parts)
 
     build_command = ["node", "node_modules/vite/bin/vite.js", "build"]
     built, build_error = _run_captured(
@@ -1346,13 +1411,13 @@ def _run_scenario_tests(
     report_parts.append(f"$ cd frontend && {shlex.join(build_command)}")
     if build_error is not None:
         report_parts.append(build_error)
-        return False, _bounded_test_report(report_parts)
+        return fail_without_cases()
     build_output = "\n".join(
         part for part in (built.stdout.strip(), built.stderr.strip()) if part
     )
     report_parts.append(f"exit={built.returncode}\n{build_output or '(no output)'}")
     if built.returncode != 0:
-        return False, _bounded_test_report(report_parts)
+        return fail_without_cases()
 
     list_command = _playwright_json_list_command(test_specs)
     listed, list_error = _run_captured(
@@ -1364,25 +1429,25 @@ def _run_scenario_tests(
     report_parts.append(f"$ cd backend && {shlex.join(list_command)}")
     if list_error is not None:
         report_parts.append(list_error)
-        return False, _bounded_test_report(report_parts)
+        return fail_without_cases()
     list_output = "\n".join(
         part for part in (listed.stdout.strip(), listed.stderr.strip()) if part
     )
     if listed.returncode != 0:
         report_parts.append(f"exit={listed.returncode}\n{list_output or '(no output)'}")
-        return False, _bounded_test_report(report_parts)
+        return fail_without_cases()
     discovery_payload = _parse_playwright_json(listed.stdout)
     if discovery_payload is None:
         report_parts.append("Playwright JSON discovery report was not found.\n" + list_output)
-        return False, _bounded_test_report(report_parts)
+        return fail_without_cases()
     try:
         cases = _playwright_cases(discovery_payload)
     except RuntimeError as exc:
         report_parts.append(str(exc))
-        return False, _bounded_test_report(report_parts)
+        return fail_without_cases()
     if not cases:
         report_parts.append("Playwright discovery returned no test cases.")
-        return False, _bounded_test_report(report_parts)
+        return fail_without_cases()
 
     expected_counts = {spec.test_file: 0 for spec in test_specs}
     for case in cases:
@@ -1393,7 +1458,7 @@ def _run_scenario_tests(
         ]
         if len(matches) != 1:
             report_parts.append(f"Could not map discovered case to exactly one file: {case}")
-            return False, _bounded_test_report(report_parts)
+            return fail_without_cases()
         expected_counts[matches[0]] += 1
 
     # Temporary copies live beside their original specs so relative imports keep
@@ -1456,9 +1521,9 @@ def _run_scenario_tests(
             if not ready:
                 server_log.seek(0)
                 report_parts.append(
-                    f"E2E server did not start (exit={server.poll()}):\n{server_log.read()[-3000:]}"
+                    f"E2E server did not start (exit={server.poll()}):\n{server_log.read()}"
                 )
-                return False, _bounded_test_report(report_parts)
+                return fail_without_cases()
 
             command = [
                 *_playwright_cli(),
@@ -1478,13 +1543,14 @@ def _run_scenario_tests(
                 report_parts.append(run_error or "Playwright did not return a result")
                 server_log.flush()
                 server_log.seek(0)
-                report_parts.append(f"E2E server output:\n{server_log.read()[-3000:]}")
-                return False, _bounded_test_report(report_parts)
+                report_parts.append(f"E2E server output:\n{server_log.read()}")
+                return fail_without_cases()
 
             payload = _parse_playwright_json(completed.stdout)
             records = _playwright_test_records(payload) if payload is not None else []
             observed_counts = {spec.test_file: 0 for spec in test_specs}
             records_passed = bool(records) and not (payload or {}).get("errors")
+            failed_case_details: list[str] = []
             for source_file, title, test_record in records:
                 source_file = source_file.replace("\\", "/")
                 matches = [
@@ -1494,13 +1560,20 @@ def _run_scenario_tests(
                 if len(matches) != 1:
                     records_passed = False
                     report_parts.append(f"Unexpected Playwright result file: {source_file}")
+                    failed_case_details.append(f"Unexpected Playwright result file: {source_file}")
                 else:
                     observed_counts[matches[0]] += 1
                 results = [item for item in test_record.get("results", []) if isinstance(item, dict)]
                 final_status = str(results[-1].get("status") or "") if results else ""
                 expected_status = str(test_record.get("expectedStatus") or "passed")
+                had_failed_result = any(result.get("status") != "passed" for result in results)
                 if expected_status != "passed" or final_status != "passed":
                     records_passed = False
+                if expected_status != "passed" or final_status != "passed" or had_failed_result:
+                    failed_case_details.append(_playwright_failed_case_detail(
+                        matches[0] if len(matches) == 1 else source_file,
+                        title, final_status, test_record,
+                    ))
                 report_parts.append(
                     f"case {source_file} {title!r}: {final_status or 'missing'}"
                 )
@@ -1525,10 +1598,26 @@ def _run_scenario_tests(
                 server_log.flush()
                 server_log.seek(0)
                 report_parts.append(f"E2E server output:\n{server_log.read()[-3000:]}")
+                if review_details is not None:
+                    review_details.extend(failed_case_details)
+                    if payload and payload.get("errors"):
+                        review_details.append(
+                            "Playwright run-level errors:\n"
+                            + json.dumps(payload["errors"], ensure_ascii=False, indent=2)
+                        )
+                    if not failed_case_details and not (payload and payload.get("errors")):
+                        server_log.seek(0)
+                        review_details.append(
+                            f"Playwright failed without a reported failed case.\n"
+                            f"Command: {shlex.join(command)}\n"
+                            f"stdout:\n{completed.stdout}\n"
+                            f"stderr:\n{completed.stderr}\n"
+                            f"E2E server output:\n{server_log.read()}"
+                        )
             return passed, _bounded_test_report(report_parts)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         report_parts.append(f"E2E batch runner failed: {exc}")
-        return False, _bounded_test_report(report_parts)
+        return fail_without_cases()
     finally:
         if server is not None and server.poll() is None:
             server.terminate()
@@ -1680,6 +1769,7 @@ def _run_requirement_gates(
     implementation_start_head: str,
     impact_files: dict[str, set[str]],
     reviewed_modules: list[RequirementModule] | None = None,
+    review_details: list[str] | None = None,
 ) -> tuple[bool, str]:
     changed_files = _working_product_changes(output_dir, implementation_start_head)
     local = _select_local_regression(module, completed_modules, changed_files, impact_files)
@@ -1729,7 +1819,13 @@ def _run_requirement_gates(
                 detail = "no new files after deduplication"
             reports.append(f"{name}: {detail}")
             continue
-        passed, report = _run_scenario_tests(output_dir, specs)
+        if review_details is None:
+            passed, report = _run_scenario_tests(output_dir, specs)
+        else:
+            gate_details: list[str] = []
+            passed, report = _run_scenario_tests(output_dir, specs, gate_details)
+            if not passed:
+                review_details.extend(f"GATE: {name}\n{detail}" for detail in gate_details)
         reports.append(f"{name}: passed={passed}\n{report}")
         all_passed = all_passed and passed
     reports.append(f"All required gates passed={all_passed}")
@@ -2055,7 +2151,7 @@ def implement_modules(
             # the single review is always followed by just one final attempt.
             max_attempts = 3
             test_report = ""
-            failure_reports: list[str] = []
+            latest_review_details: list[str] = []
             tests_passed = False
             review_request = None
             reviewed_modules: list[RequirementModule] = []
@@ -2097,13 +2193,6 @@ def implement_modules(
                 review_request = getattr(result, "test_review_request", None)
                 if review_request is not None:
                     implementation_thread.review_available = False
-                    test_report = (
-                        f"Implementation agent requested test review after attempt {attempt}. "
-                        "These are untrusted allegations: verify them independently against the "
-                        "scenario and runtime contract, not merely the implementation's behavior.\n"
-                        + json.dumps(review_request, ensure_ascii=False)
-                    )
-                    failure_reports.append(test_report)
                     print(f"[codex][test-review] node={module.node_id} trigger=tool attempt={attempt} "
                           f"request={json.dumps(review_request, ensure_ascii=False)}", flush=True)
                     break
@@ -2114,13 +2203,14 @@ def implement_modules(
                     phase="implement",
                 )
                 _ensure_dependencies(output_dir)
+                attempt_review_details: list[str] = []
                 tests_passed, test_report = _run_requirement_gates(
                     output_dir, module, completed_modules, test_specs,
-                    implementation_start_head, impact_files,
+                    implementation_start_head, impact_files, None, attempt_review_details,
                 )
                 if tests_passed:
                     break
-                failure_reports.append(test_report)
+                latest_review_details = attempt_review_details
                 _log_test_attempt_failure(
                     output_dir,
                     skills_dir,
@@ -2162,7 +2252,7 @@ def implement_modules(
                     phase="test",
                 )
                 review_result = review_thread.run(
-                    _test_review_prompt(module, failure_reports)
+                    _test_review_prompt(module, latest_review_details, review_request)
                 )
                 if getattr(review_result, "error", None) is not None:
                     raise RuntimeError(
