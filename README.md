@@ -102,6 +102,9 @@ before a gate fails, there is no runner error report. Every failed Playwright ca
 is identified by its original test file and up to two available, untruncated error stacks,
 including failures from local or global regression. The prompt contains no earlier-leaf YAML or
 test mapping.
+Implementation repair prompts use the same complete, per-case details from only the latest failed
+gate attempt, both before and after review. A review requested before any gate failure leaves the
+post-review repair prompt without a runner error report.
 It selects relevant test files in its isolated workspace and calls `read_requirement_node` to
 read authoritative YAML for selected current or completed leaves; the tool cannot return future
 leaves. Future-leaf tests and test infrastructure remain protected. The reviewer logs changed

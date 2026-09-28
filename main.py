@@ -102,6 +102,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("requirement_path", help="Directory containing requirements.yaml.")
     parser.add_argument("--output-dir", required=True, help="Target directory for the generated project.")
     parser.add_argument(
+        "--resume-completed", type=int, default=0, metavar="COUNT",
+        help="Resume an existing output after COUNT completed leaves; reuse tests already present for the next leaf.",
+    )
+    parser.add_argument(
         "--type",
         dest="task_type",
         default=os.environ.get("ARCBENCH_TASK_TYPE", "web"),
@@ -1637,7 +1641,7 @@ def _repair_prompt(test_report: str, test_specs: list[ScenarioTestSpec]) -> str:
         The runner independently executed the scenario tests and they did not all pass.
 
         ```text
-        {test_report[-16000:]}
+        {test_report}
         ```
 
         Diagnose and fix product implementation only. The protected tests are: {protected}
@@ -1658,6 +1662,10 @@ def _post_review_repair_prompt(
     reviewed_prior = ", ".join(
         spec.test_file for item in (reviewed_modules or []) for spec in _scenario_test_specs(item)
     ) or "(none)"
+    failure_section = (
+        f"The runner's most recent failure report was:\n```text\n{test_report}\n```"
+        if test_report else ""
+    )
     return textwrap.dedent(
         f"""
         An independent test-review agent has now assessed the current leaf tests, either at your
@@ -1671,10 +1679,7 @@ def _post_review_repair_prompt(
         {review_feedback or '(No written feedback; inspect the current tests.)'}
         ```
 
-        The runner's most recent failure report was:
-        ```text
-        {test_report[-16000:]}
-        ```
+        {failure_section}
 
         Re-read the current tests on disk and fix product implementation until every case passes.
         Previously completed leaves whose tests were changed by review must also pass:
@@ -2029,9 +2034,16 @@ def implement_modules(
     output_dir: Path,
     modules: list[RequirementModule],
     skills_dir: Path,
+    *,
+    resume_completed: int = 0,
 ) -> None:
+    if not 0 <= resume_completed <= len(modules):
+        raise ValueError(f"--resume-completed must be between 0 and {len(modules)}")
     model = os.environ.get("MODEL", "").strip() or None
-    completed_modules: list[RequirementModule] = []
+    completed_modules: list[RequirementModule] = list(modules[:resume_completed])
+    # Historical per-leaf product diffs are unavailable when an exported run
+    # contains files but no Git objects. Missing entries intentionally select
+    # all prior leaves for local regression instead of silently dropping tests.
     impact_files: dict[str, set[str]] = {}
 
     _set_failure_context(stage="checkpoint_repository_setup")
@@ -2046,20 +2058,35 @@ def implement_modules(
     _set_failure_context(stage="freeze_initial_template")
     initial_template = freeze_initial_template(output_dir, requirements_dir)
     print(f"[codex] Frozen initial template captured: {initial_template}", flush=True)
+    for completed in completed_modules:
+        _validate_scenario_tests(output_dir, completed, _scenario_test_specs(completed))
+    if completed_modules:
+        print(f"[codex][resume] Preserving {resume_completed} completed leaves; "
+              f"starting at {modules[resume_completed].node_id if resume_completed < len(modules) else 'end'}", flush=True)
+
+    reuse_first_tests = False
+    if resume_completed < len(modules) and resume_completed:
+        first_specs = _scenario_test_specs(modules[resume_completed])
+        present = [spec for spec in first_specs if (output_dir / spec.test_file).is_file()]
+        if present:
+            _validate_scenario_tests(output_dir, modules[resume_completed], first_specs)
+            reuse_first_tests = True
     with ExitStack() as agents:
         pipeline = LeafTestPipeline(requirements_dir, output_dir, skills_dir, model, initial_template)
         agents.callback(pipeline.close)
-        if modules:
-            pipeline.start(modules[0], completed_modules)
+        if resume_completed < len(modules) and not reuse_first_tests:
+            pipeline.start(modules[resume_completed], completed_modules)
         # modules already uses the stable, dependency-aware topological execution order.
-        for position, module in enumerate(modules):
+        for position in range(resume_completed, len(modules)):
+            module = modules[position]
             _set_failure_context(
                 stage="scenario_test_mapping",
                 node_id=module.node_id,
                 phase="test",
             )
-            prepared = pipeline.take(module)
-            test_specs = prepared.specs
+            reuse_tests = position == resume_completed and reuse_first_tests
+            prepared = None if reuse_tests else pipeline.take(module)
+            test_specs = _scenario_test_specs(module) if reuse_tests else prepared.specs
             print(
                 f"[codex] Testing leaf {module.index}/{module.total}: {module.node_id} "
                 f"({len(test_specs)} scenarios)",
@@ -2069,14 +2096,17 @@ def implement_modules(
             if test_start_head is None:
                 raise RuntimeError("Checkpoint repository has no baseline commit")
             allowed_test_files = {spec.test_file for spec in test_specs}
-            test_thread = prepared.agent
-            _set_failure_context(
-                stage="test_prefetch_promotion",
-                node_id=module.node_id,
-                phase="test",
-            )
-            print(f"[codex][pipeline] Promoting tests for {module.node_id}", flush=True)
-            test_thread.sync_changes()
+            test_thread = None if reuse_tests else prepared.agent
+            if test_thread is not None:
+                _set_failure_context(
+                    stage="test_prefetch_promotion",
+                    node_id=module.node_id,
+                    phase="test",
+                )
+                print(f"[codex][pipeline] Promoting tests for {module.node_id}", flush=True)
+                test_thread.sync_changes()
+            else:
+                print(f"[codex][resume] Reusing existing tests for {module.node_id}", flush=True)
 
             _set_failure_context(
                 stage="scenario_test_structure_validation",
@@ -2095,11 +2125,10 @@ def implement_modules(
                 node_id=module.node_id,
                 phase="test",
             )
-            test_checkpoint = _run_checkpoint(
-                output_dir,
-                skills_dir,
-                "commit",
-                message=test_thread.commit_message or _fallback_commit_message(module, "tests"),
+            test_checkpoint = (
+                _run_checkpoint(output_dir, skills_dir, "commit",
+                                message=test_thread.commit_message or _fallback_commit_message(module, "tests"))
+                if test_thread is not None else {"head": test_start_head}
             )
             test_status = _run_checkpoint(output_dir, skills_dir, "status")
             if str(test_status.get("status") or "").strip():
@@ -2152,6 +2181,7 @@ def implement_modules(
             max_attempts = 3
             test_report = ""
             latest_review_details: list[str] = []
+            latest_failure_report = ""
             tests_passed = False
             review_request = None
             reviewed_modules: list[RequirementModule] = []
@@ -2166,7 +2196,7 @@ def implement_modules(
                         test_specs,
                     )
                 else:
-                    prompt = _repair_prompt(test_report, test_specs)
+                    prompt = _repair_prompt(latest_failure_report, test_specs)
                     print(
                         f"[codex] Repairing {module.node_id} after failed scenario tests "
                         f"({attempt}/{max_attempts})",
@@ -2211,6 +2241,7 @@ def implement_modules(
                 if tests_passed:
                     break
                 latest_review_details = attempt_review_details
+                latest_failure_report = "\n\n".join(attempt_review_details)
                 _log_test_attempt_failure(
                     output_dir,
                     skills_dir,
@@ -2309,7 +2340,7 @@ def implement_modules(
                 )
                 result = implementation_thread.run(
                     _post_review_repair_prompt(
-                        test_report, test_specs,
+                        latest_failure_report, test_specs,
                         getattr(review_result, "final_response", "") or "",
                         reviewed_modules,
                     )
@@ -2425,7 +2456,8 @@ def main() -> int:
         log_skills_dir = skills_dir
         _set_failure_context(stage="requirements_load")
         modules = load_root_modules(requirements_dir)
-        implement_modules(requirements_dir, output_dir, modules, skills_dir)
+        implement_modules(requirements_dir, output_dir, modules, skills_dir,
+                          resume_completed=args.resume_completed)
         return 0
     except Exception as error:
         _log_failure(

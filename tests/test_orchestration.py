@@ -146,6 +146,21 @@ class RequirementContextTests(unittest.TestCase):
         self.assertIn(".runtime/template", test_prompt)
         self.assertIn("page.goto('/')", test_prompt)
 
+    def test_implementation_repair_prompts_keep_complete_case_failures(self):
+        specs = main._scenario_test_specs(leaf("CURRENT"))
+        long_stack = "stack-start-" + "x" * 30000 + "-stack-end"
+        report = (
+            "GATE: current-leaf\nFILE: first.spec.js\nERROR STACK 1:\n"
+            + long_stack
+            + "\nERROR STACK 2:\nsecond stack"
+            + "\n\nGATE: local-regression\nFILE: prior.spec.js\nERROR STACK 1:\nprior stack"
+        )
+        for prompt in (main._repair_prompt(report, specs), main._post_review_repair_prompt(report, specs)):
+            self.assertIn(long_stack, prompt)
+            self.assertIn("FILE: first.spec.js", prompt)
+            self.assertIn("FILE: prior.spec.js", prompt)
+            self.assertIn("ERROR STACK 2:\nsecond stack", prompt)
+
     def test_inherited_folder_dependency_expands_all_nested_leaves(self):
         with tempfile.TemporaryDirectory() as directory:
             a, b, c = (leaf(name) for name in ("A", "B", "C"))
@@ -666,6 +681,7 @@ class WorkflowTests(unittest.TestCase):
     def exercise(self, gate_results: list[bool], *, request_on_attempt: int | None = None, request_again=False):
         events: list[tuple[str, bool]] = []
         self.review_prompts = []
+        self.implement_prompts = []
         gate_outcomes = iter(gate_results)
         gate_count = 0
 
@@ -674,7 +690,11 @@ class WorkflowTests(unittest.TestCase):
             gate_count += 1
             okay = next(gate_outcomes)
             if not okay and len(args) == 8:
-                args[-1].append(f"latest-error-{gate_count}")
+                args[-1].extend([
+                    f"GATE: current-leaf\nFILE: current.spec.js\nERROR STACK 1:\nlatest-error-{gate_count}"
+                    f"\nERROR STACK 2:\nsecond-error-{gate_count}",
+                    f"GATE: local-regression\nFILE: prior.spec.js\nERROR STACK 1:\nprior-error-{gate_count}",
+                ])
             return okay, "gate report"
 
         with tempfile.TemporaryDirectory() as directory:
@@ -696,6 +716,8 @@ class WorkflowTests(unittest.TestCase):
                     events.append((self.role, self.authorize_commit))
                     if self.role == "test-review":
                         self_outer.review_prompts.append(prompt)
+                    if self.role == "implement" and not self.authorize_commit:
+                        self_outer.implement_prompts.append(prompt)
                     if self.role == "test":
                         for path in self.test_files:
                             target = self.output / path
@@ -749,6 +771,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("latest-error-3", self.review_prompts[0])
         self.assertNotIn("latest-error-1", self.review_prompts[0])
         self.assertNotIn("latest-error-2", self.review_prompts[0])
+        self.assertIn("latest-error-1", self.implement_prompts[1])
+        self.assertNotIn("latest-error-1", self.implement_prompts[2])
+        self.assertIn("latest-error-2", self.implement_prompts[2])
+        self.assertIn("latest-error-3", self.implement_prompts[3])
+        self.assertNotIn("latest-error-2", self.implement_prompts[3])
+        self.assertIn("FILE: prior.spec.js", self.implement_prompts[3])
+        self.assertNotIn("gate report", self.implement_prompts[3])
 
     def test_fourth_failure_never_authorizes_commit(self):
         events, error = self.exercise([False, False, False, False])
@@ -763,6 +792,7 @@ class WorkflowTests(unittest.TestCase):
                                   ("refresh", False), ("implement", False), ("implement", True)])
         self.assertNotIn("Latest runner failure", self.review_prompts[0])
         self.assertIn("Test hardcodes the wrong port", self.review_prompts[0])
+        self.assertNotIn("The runner's most recent failure report", self.implement_prompts[1])
 
     def test_tool_request_after_one_failed_gate_skips_remaining_normal_attempts(self):
         events, error = self.exercise([False, True], request_on_attempt=2)
@@ -771,6 +801,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(events.count(("test-review", False)), 1)
         self.assertIn("latest-error-1", self.review_prompts[0])
         self.assertIn("Test hardcodes the wrong port", self.review_prompts[0])
+        self.assertIn("latest-error-1", self.implement_prompts[-1])
+        self.assertIn("FILE: prior.spec.js", self.implement_prompts[-1])
 
     def test_tool_requested_review_final_failure_exits_without_extra_attempts(self):
         events, error = self.exercise([False], request_on_attempt=1)
@@ -794,7 +826,7 @@ class WorkflowTests(unittest.TestCase):
 class PipelinedWorkflowTests(unittest.TestCase):
     def exercise(self, *, late_tests=False, implementation_error=False, test_error=False,
                  gate_failures=0, request_review=False, request_review_on="A",
-                 review_changes_previous=False):
+                 review_changes_previous=False, resume_completed=0):
         events = []
         next_started, next_generated = threading.Event(), threading.Event()
         implement_started, release_tests = threading.Event(), threading.Event()
@@ -807,6 +839,12 @@ class PipelinedWorkflowTests(unittest.TestCase):
             nodes = [leaf("C", ["B"]).subtree, leaf("B", ["A"]).subtree, leaf("A").subtree]
             (requirements / "requirements.yaml").write_text(yaml.safe_dump({"id": "ROOT", "children": nodes}))
             modules = main.load_root_modules(requirements)
+            if resume_completed:
+                for module in modules[:resume_completed + 1]:
+                    for spec in main._scenario_test_specs(module):
+                        target = output / spec.test_file
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_text("const {test}=require('@playwright/test'); test('scenario',()=>{});\n")
             head = ["baseline"]
             counter = [0]
             gate_counts = {}
@@ -931,7 +969,8 @@ class PipelinedWorkflowTests(unittest.TestCase):
                 patch.object(main, "_log_failure") as failure_log, patch.object(main, "_emit_runtime_signal"):
                 error = None
                 try:
-                    main.implement_modules(requirements, output, modules, output / "skills")
+                    main.implement_modules(requirements, output, modules, output / "skills",
+                                           resume_completed=resume_completed)
                 except RuntimeError as caught:
                     error = caught
                 return events, error, list(failure_log.call_args_list)
@@ -944,6 +983,15 @@ class PipelinedWorkflowTests(unittest.TestCase):
         self.assertIn(("promote", "B", "implement A"), events)
         self.assertEqual([event[1] for event in events if event[0] == "checkpoint"],
                          ["tests A", "implement A", "tests B", "implement B", "tests C", "implement C"])
+
+    def test_resume_reuses_current_tests_and_starts_next_prefetch(self):
+        events, error, _ = self.exercise(resume_completed=1)
+        self.assertIsNone(error)
+        self.assertEqual([event[2] for event in events if event[:2] == ("run", "implement") and not event[3]],
+                         ["B", "C"])
+        self.assertEqual([event[1] for event in events if event[0] == "checkpoint"],
+                         ["implement B", "tests C", "implement C"])
+        self.assertIn(("generated", "C"), events)
 
     def test_next_implementation_waits_for_late_tests(self):
         events, error, _ = self.exercise(late_tests=True)
