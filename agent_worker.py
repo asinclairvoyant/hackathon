@@ -9,7 +9,7 @@ from pathlib import Path
 
 from openai_codex import CodexConfig, Thread
 from openai_codex.client import CodexClient
-from agent_isolation import enforce_landlock
+from agent_isolation import enforce_landlock, verify_linked_dependencies
 from agent_review import REQUIREMENT_TOOL, REVIEW_TOOL, TestReviewControl, run_reviewable_turn
 from agent_transport import run_with_transport_recovery
 from main import _codex_config
@@ -39,6 +39,9 @@ def worker() -> None:
         pass
     else:
         raise RuntimeError("Kernel isolation self-test failed: worker source is readable")
+    verified_dependencies = verify_linked_dependencies(workspace, request["role"])
+    print(f"[codex][dependency-access] role={request['role']} "
+          f"verified_links={json.dumps(verified_dependencies, sort_keys=True)}", file=sys.stderr, flush=True)
     control = TestReviewControl(request["role"], request.get("requirement_nodes"))
     with CodexClient(config=_codex_config(CodexConfig), approval_handler=control) as codex:
         codex.initialize()

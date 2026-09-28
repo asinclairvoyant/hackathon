@@ -1395,6 +1395,67 @@ def _run_captured(
         return None, f"EXECUTION ERROR: {exc}"
 
 
+def _run_playwright_with_case_progress(
+    command: list[str], *, cwd: Path, timeout_seconds: int, env: dict[str, str],
+) -> tuple[subprocess.CompletedProcess[str] | None, str | None]:
+    """Capture the JSON report while logging each completed Playwright case live."""
+    with tempfile.TemporaryDirectory(prefix="arcbench-playwright-progress-") as temporary:
+        progress = Path(temporary) / "cases.jsonl"
+        progress.touch()
+        run_env = dict(env, ARCBENCH_CASE_PROGRESS_FILE=str(progress))
+        with (Path(temporary) / "stdout").open("w+b") as stdout, \
+             (Path(temporary) / "stderr").open("w+b") as stderr:
+            try:
+                process = subprocess.Popen(command, cwd=str(cwd), env=run_env,
+                                           stdout=stdout, stderr=stderr)
+            except OSError as exc:
+                return None, f"EXECUTION ERROR: {exc}"
+            deadline = time.monotonic() + timeout_seconds
+            offset = 0
+            pending = ""
+
+            def drain() -> None:
+                nonlocal offset, pending
+                with progress.open("r", encoding="utf-8", errors="replace") as stream:
+                    stream.seek(offset)
+                    pending += stream.read()
+                    offset = stream.tell()
+                lines = pending.split("\n")
+                pending = lines.pop()
+                for line in lines:
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(record, dict):
+                        continue
+                    status = str(record.get("status") or "missing")
+                    source_file = re.sub(r"arcbench_batch_[0-9a-f]+_", "", str(record.get("file") or ""))
+                    print(
+                        f"[codex][case] status={status} file={source_file} "
+                        f"test={record.get('title')!r} duration_ms={record.get('duration_ms')} "
+                        f"retry={record.get('retry')}", flush=True,
+                    )
+
+            timed_out = False
+            while process.poll() is None:
+                drain()
+                if time.monotonic() >= deadline:
+                    process.kill()
+                    timed_out = True
+                    break
+                time.sleep(0.2)
+            process.wait()
+            drain()
+            stdout.seek(0)
+            stderr.seek(0)
+            output = stdout.read().decode("utf-8", errors="replace")
+            errors = stderr.read().decode("utf-8", errors="replace")
+            if timed_out:
+                return None, f"TIMEOUT after {timeout_seconds}s\n{output}{errors}"
+            return subprocess.CompletedProcess(command, process.returncode, output, errors), None
+
+
 def _bounded_test_report(parts: list[str]) -> str:
     report = "\n".join(parts)
     limit = 48000
@@ -1549,11 +1610,11 @@ def _run_scenario_tests(
             command = [
                 *_playwright_cli(),
                 "--config=playwright.config.js",
-                "--reporter=json",
+                f"--reporter={Path(__file__).with_name('arcbench_case_reporter.js')},json",
                 "--workers=1",
                 *(wrapper.relative_to(backend_dir).as_posix() for wrapper in wrapper_paths),
             ]
-            completed, run_error = _run_captured(
+            completed, run_error = _run_playwright_with_case_progress(
                 command,
                 cwd=backend_dir,
                 timeout_seconds=max(timeout_seconds, 60 + 45 * len(cases)),

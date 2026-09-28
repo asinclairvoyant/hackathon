@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 import yaml
 import main
-from agent_isolation import IsolatedAgent, prepare_agent_workspace, _merge_test_traceability, freeze_initial_template, initial_template_path
+from agent_isolation import IsolatedAgent, prepare_agent_workspace, _merge_test_traceability, freeze_initial_template, initial_template_path, verify_linked_dependencies
 
 
 def leaf(node_id: str, dependencies: list[str] | None = None, index: int = 1, total: int = 4) -> main.RequirementModule:
@@ -37,6 +37,24 @@ class DependencySetupTests(unittest.TestCase):
             (project / 'package-lock.json').write_text(json.dumps({'lockfileVersion': 3,
                 'packages': {'': manifest}}))
         return root
+
+    def test_playwright_case_progress_is_logged_before_process_finishes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            command = [sys.executable, "-u", "-c", (
+                "import json,os,time; "
+                "open(os.environ['ARCBENCH_CASE_PROGRESS_FILE'],'a').write("
+                "json.dumps({'file':'a.spec.js','title':'first case','status':'passed',"
+                "'duration_ms':12,'retry':0})+'\\n'); "
+                "time.sleep(0.3); print('final json')"
+            )]
+            stream = io.StringIO()
+            with patch('sys.stdout', stream):
+                result, error = main._run_playwright_with_case_progress(
+                    command, cwd=Path(directory), timeout_seconds=5, env=os.environ.copy(),
+                )
+            self.assertIsNone(error)
+            self.assertEqual(result.stdout.strip(), 'final json')
+            self.assertIn('[codex][case] status=passed file=a.spec.js', stream.getvalue())
 
     def test_stale_lock_is_repaired_and_existing_modules_are_reinstalled(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -483,6 +501,7 @@ class PlaywrightFailureDetailTests(unittest.TestCase):
 
             review_details = []
             with patch.object(main, "_run_captured", side_effect=captured), \
+                 patch.object(main, "_run_playwright_with_case_progress", side_effect=captured), \
                  patch.object(main.subprocess, "Popen", return_value=Server()), \
                  patch.object(main.urllib.request, "urlopen", side_effect=lambda *args, **kwargs: Response(b'{"arcbench_e2e":true}')):
                 passed, _ = main._run_scenario_tests(output, [spec], review_details)
@@ -496,6 +515,32 @@ class PlaywrightFailureDetailTests(unittest.TestCase):
 
 
 class KernelIsolationTests(unittest.TestCase):
+    def test_dependency_startup_check_reads_link_targets_and_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = root / "shared/playwright-test"
+            package.mkdir(parents=True)
+            (package / "cli.js").write_text("// probe")
+            modules = root / "workspace/backend/node_modules"
+            (modules / "@playwright").mkdir(parents=True)
+            (modules / "@playwright/test").symlink_to(package, target_is_directory=True)
+            self.assertEqual(verify_linked_dependencies(root / "workspace", "test"),
+                             ["backend/node_modules/@playwright/test/cli.js"])
+            vite = root / "shared/vite"
+            (vite / "bin").mkdir(parents=True)
+            (vite / "bin/vite.js").write_text("// vite")
+            frontend_modules = root / "workspace/frontend/node_modules"
+            frontend_modules.mkdir(parents=True)
+            (frontend_modules / "vite").symlink_to(vite, target_is_directory=True)
+            self.assertEqual(verify_linked_dependencies(root / "workspace", "implement"), [
+                "backend/node_modules/@playwright/test/cli.js",
+                "frontend/node_modules/vite/bin/vite.js",
+            ])
+            (modules / "@playwright/test").unlink()
+            (modules / "@playwright/test").symlink_to(root / "missing", target_is_directory=True)
+            with self.assertRaisesRegex(RuntimeError, "Sandbox cannot read linked dependency"):
+                verify_linked_dependencies(root / "workspace", "test")
+
     def test_boundary_snapshot_copies_completed_product_code_but_not_prior_tests(self):
         with tempfile.TemporaryDirectory() as directory:
             agent, test_path = self.staged_agent(directory)

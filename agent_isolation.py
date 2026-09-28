@@ -147,6 +147,28 @@ def _link_dependency_packages(source: Path, target: Path) -> None:
             shutil.copy2(child, destination)
 
 
+def verify_linked_dependencies(workspace: Path, role: str) -> list[str]:
+    """Probe the package entrypoints actually needed by this role after sandboxing."""
+    probes = [("backend", "@playwright/test", "cli.js")]
+    if role != "test":
+        probes.append(("frontend", "vite", "bin/vite.js"))
+    verified: list[str] = []
+    for project, package, entrypoint in probes:
+        link = workspace / project / "node_modules" / package
+        candidate = link / entrypoint
+        if not link.is_symlink():
+            raise RuntimeError(f"Required dependency link is missing: {link}")
+        try:
+            with candidate.open("rb") as package_file:
+                package_file.read(1)
+        except OSError as exc:
+            raise RuntimeError(
+                f"Sandbox cannot read linked dependency {candidate}: {type(exc).__name__}: {exc}"
+            ) from exc
+        verified.append(candidate.relative_to(workspace).as_posix())
+    return verified
+
+
 def _copy_test_tooling(source: Path, target: Path) -> None:
     """Freeze only Playwright tooling; a concurrent npm ci must not invalidate tests."""
     for package in ("@playwright/test", "playwright", "playwright-core"):
@@ -221,6 +243,9 @@ def prepare_agent_workspace(
             if path.startswith(".codex/skills/") or path == ".gitignore" or path in test_files
             or (include_product_code and _test_snapshot_product_path(path))
         }
+        product_paths = {path for path in paths if _test_snapshot_product_path(path)} if include_product_code else set()
+        if include_product_code and not product_paths:
+            raise RuntimeError("Test snapshot requested implementation code but contained no product files")
     else:
         source_dir = output_dir
         paths = git_files(output_dir)
@@ -228,6 +253,14 @@ def prepare_agent_workspace(
         source = source_dir / relative
         if source.is_file() and not _raw_requirement(source, requirements_dir):
             _copy_file(source, workspace / relative)
+    if role == "test" and include_product_code:
+        for relative in sorted(product_paths):
+            if hashlib.sha256((source_dir / relative).read_bytes()).digest() != hashlib.sha256(
+                (workspace / relative).read_bytes()
+            ).digest():
+                raise RuntimeError(f"Test workspace implementation snapshot differs: {relative}")
+        print(f"[codex][test-snapshot] verified_product_files={len(product_paths)} "
+              f"source={initial_template}", flush=True)
 
     if role == "test":
         backend = workspace / "backend"
