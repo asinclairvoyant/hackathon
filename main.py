@@ -362,7 +362,17 @@ def _shared_developer_instructions(skills_dir: Path) -> str:
     ).strip()
 
 
-def _test_developer_instructions(skills_dir: Path) -> str:
+def _test_developer_instructions(skills_dir: Path, *, implementation_snapshot: bool = False) -> str:
+    snapshot_description = (
+        "The directory .runtime/template is a read-only application snapshot captured after the "
+        "previous top-level requirement was committed. Completed implementation code from that "
+        "boundary is also copied into this test workspace for inspection. Neither copy refreshes "
+        "during the current top-level requirement; do not change product code."
+        if implementation_snapshot else
+        "The directory .runtime/template is a read-only snapshot of this run's initial application, "
+        "captured before any leaf agent runs. You may inspect its original template code, fixtures, "
+        "and testing configuration. It contains no later implementation changes."
+    )
     return textwrap.dedent(
         f"""
         You are the test agent for one ARC-Bench requirement leaf. Your only product change is to
@@ -376,11 +386,9 @@ def _test_developer_instructions(skills_dir: Path) -> str:
         contain at least one direct Playwright `test(...)` case. It may contain as many test cases
         as the matching scenario needs, but must not cover scenarios assigned to other files. Do
         not use focused, skipped, expected-failure, parameterized, generated, or placeholder cases.
-        The directory .runtime/template is a read-only snapshot of this run's INITIAL application,
-        captured before any leaf agent runs. You may inspect its original template code, fixtures,
-        and testing configuration. It never contains later implementation changes and never refreshes.
+        {snapshot_description}
         The live application, original Git objects, and raw requirements YAML remain inaccessible.
-        Do not run the application or treat initial template behavior as the acceptance oracle;
+        Do not run the application or treat snapshot behavior as the acceptance oracle;
         derive expectations from the supplied scenarios. The local backend/playwright.config.js is
         copied from that frozen template. Use page.goto('/') and other relative navigation with
         its configured baseURL; never invent localhost ports, absolute base URLs or BASE_URL fallbacks.
@@ -617,6 +625,8 @@ def _test_prompt(
     skills_dir: Path,
     git_handoff: str,
     test_specs: list[ScenarioTestSpec],
+    *,
+    implementation_snapshot: bool = False,
 ) -> str:
     context_yaml, current_yaml = _requirements_yaml(module, completed_modules)
     discovery_command = _playwright_list_command_text(test_specs)
@@ -628,6 +638,14 @@ def _test_prompt(
         }
         for spec in test_specs
     ]
+    snapshot_guidance = (
+        "A read-only snapshot of implementation code committed before this top-level requirement "
+        "is available at .runtime/template, with a copy of product files in this workspace. "
+        "It does not include later implementation work in this top-level requirement."
+        if implementation_snapshot else
+        "A read-only frozen initial template is available at .runtime/template. You may read its "
+        "original code and testing configuration, but cannot access later implementation work."
+    )
     return textwrap.dedent(
         f"""
         Create acceptance tests for requirement leaf {module.index}/{module.total}:
@@ -661,11 +679,10 @@ def _test_prompt(
         scenario into multiple test cases whenever useful. Use accessible roles and names from the
         requirement instead of implementation-specific selectors.
 
-        A read-only frozen initial template is available at .runtime/template. You may read its
-        original code and testing configuration, but cannot access the live implementation or raw
-        requirement files. Build acceptance expectations from the supplied requirement context,
-        not from the initial code's behavior. The local Playwright configuration preserves the
-        initial template's baseURL: use page.goto('/') and relative navigation, not an invented
+        {snapshot_guidance} You cannot access the live implementation or raw requirement files.
+        Build acceptance expectations from the supplied requirement context, not from snapshot
+        behavior. The local Playwright configuration preserves the snapshot's baseURL: use
+        page.goto('/') and relative navigation, not an invented
         absolute URL, localhost port or BASE_URL fallback. Do not change the Playwright config.
         Use the traceability skill to register one test row
         per mapping with req_id={module.node_id}, the exact scenario_id and file_path. Verify that
@@ -1941,6 +1958,12 @@ class PreparedLeafTests:
     future: Future[None]
 
 
+def _top_level_requirement_id(module: RequirementModule) -> str:
+    """The direct child of ROOT containing this leaf, or the leaf itself."""
+    top_level = module.ancestor_path[1] if len(module.ancestor_path) > 1 else module.subtree
+    return str(top_level.get("id") or top_level.get("req_id") or module.node_id)
+
+
 class LeafTestPipeline:
     """One-leaf lookahead; background work never writes the authoritative tree."""
 
@@ -1950,11 +1973,12 @@ class LeafTestPipeline:
         self.skills_dir = skills_dir
         self.model = model
         self.initial_template = initial_template
+        self.include_product_code = False
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="leaf-test")
         self.pending: PreparedLeafTests | None = None
         self.cancelled = Event()
 
-    def start(self, module: RequirementModule, completed_modules: list[RequirementModule]) -> None:
+    def start(self, module: RequirementModule, completed_modules: list[RequirementModule], *, concurrent_implementation: bool = False) -> None:
         if self.pending is not None:
             raise RuntimeError("Only one upcoming leaf may be prefetched")
         stage = "scenario_test_mapping"
@@ -1965,16 +1989,21 @@ class LeafTestPipeline:
             stage = "test_prefetch_workspace"
             # Capture tooling and Git handoff before the current implementation can edit them.
             workspace = prepare_agent_workspace(self.output_dir, self.requirements_dir, "test", allowed,
-                                                initial_template=self.initial_template)
+                                                initial_template=self.initial_template,
+                                                include_product_code=self.include_product_code)
             skills = workspace / ".codex" / "skills"
             prompt = _test_prompt(module, self.requirements_dir, list(completed_modules), skills,
-                                  _git_handoff(self.output_dir), specs)
-            prompt += ("\n\nThis is pipelined test preparation. The preceding leaf may still be "
-                       "under implementation; prerequisite YAML describes the required contract, "
-                       "not a claim that its implementation has already finished.")
+                                  _git_handoff(self.output_dir), specs,
+                                  implementation_snapshot=self.include_product_code)
+            if concurrent_implementation:
+                prompt += ("\n\nThis is pipelined test preparation. The preceding leaf may still be "
+                           "under implementation; prerequisite YAML describes the required contract, "
+                           "not a claim that its implementation has already finished.")
             stage = "test_agent_session_start"
             agent = IsolatedAgent(workspace, self.output_dir, self.requirements_dir, "test", allowed,
-                                  self.model, _test_developer_instructions(skills))
+                                  self.model, _test_developer_instructions(
+                                      skills, implementation_snapshot=self.include_product_code,
+                                  ))
             print(f"[codex][pipeline] Preparing tests {module.index}/{module.total}: {module.node_id} "
                   f"({len(specs)} scenarios; isolated, deferred promotion)", flush=True)
             future = self.executor.submit(self._generate, module, specs, agent, prompt)
@@ -2073,6 +2102,7 @@ def implement_modules(
             reuse_first_tests = True
     with ExitStack() as agents:
         pipeline = LeafTestPipeline(requirements_dir, output_dir, skills_dir, model, initial_template)
+        pipeline.include_product_code = resume_completed > 0
         agents.callback(pipeline.close)
         if resume_completed < len(modules) and not reuse_first_tests:
             pipeline.start(modules[resume_completed], completed_modules)
@@ -2174,8 +2204,10 @@ def implement_modules(
                 model, _implement_developer_instructions(implementation_skills),
             )
             agents.callback(implementation_thread.close)
-            if position + 1 < len(modules):
-                pipeline.start(modules[position + 1], completed_modules)
+            if position + 1 < len(modules) and (
+                _top_level_requirement_id(module) == _top_level_requirement_id(modules[position + 1])
+            ):
+                pipeline.start(modules[position + 1], completed_modules, concurrent_implementation=True)
             # Up to three attempts before review, or an earlier explicit tool request;
             # the single review is always followed by just one final attempt.
             max_attempts = 3
@@ -2436,6 +2468,21 @@ def implement_modules(
             )
             completed_modules.append(module)
             impact_files[module.node_id] = passed_product_files
+            if position + 1 < len(modules) and (
+                _top_level_requirement_id(module) != _top_level_requirement_id(modules[position + 1])
+            ):
+                next_module = modules[position + 1]
+                _set_failure_context(
+                    stage="top_level_test_snapshot_refresh", node_id=next_module.node_id, phase="test",
+                )
+                pipeline.initial_template = freeze_initial_template(output_dir, requirements_dir)
+                pipeline.include_product_code = True
+                print(
+                    f"[codex][pipeline] Refreshed test code snapshot after "
+                    f"{_top_level_requirement_id(module)} for {_top_level_requirement_id(next_module)}: "
+                    f"{pipeline.initial_template}", flush=True,
+                )
+                pipeline.start(next_module, completed_modules)
 
 
 def main() -> int:

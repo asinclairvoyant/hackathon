@@ -27,10 +27,13 @@ completed leaves are not included. At session start the runner captures the auth
 status and five most recent commits, and requires the model to inspect its local Git status/log.
 
 Every agent runs in a private workspace under an inherited Linux Landlock filesystem allowlist.
-Test agents can inspect a sanitized, read-only snapshot of this run's initial application at
-`.runtime/template`, including original template source, fixtures and testing configuration.
-The runner captures it once after dependency setup and before any leaf session; it never updates
-from later implementation changes. Original requirements, environment/secret files, runtime events
+Test agents can inspect a sanitized, read-only application snapshot at `.runtime/template`,
+including source, fixtures and testing configuration. The runner captures the initial snapshot
+before any leaf session. When execution moves to a different top-level requirement (for example,
+REQ1 to REQ2), it refreshes the snapshot only after the preceding leaf's implementation commit,
+and copies all completed product code from that snapshot into the new group's test workspaces.
+The snapshot stays fixed within each top-level group; concurrent implementation changes cannot
+leak into a prefetched test agent. Original requirements, environment/secret files, runtime events
 and original Git objects are excluded. Implementation agents read the latest application and tests.
 Both roles are denied access to the authoritative project and original requirements files through
 absolute paths, symlinks, and original Git objects. Their Git histories preserve recent commit
@@ -38,21 +41,24 @@ messages using sanitized trees; local hashes differ from the authoritative runne
 The runner imports permitted changes and records the real project commits. Linux with Landlock
 ABI >= 3 is required; unavailable isolation is a fatal setup error, never an unrestricted fallback.
 
-Test generation uses a one-leaf pipeline in this same stable topological order: while leaf N is
-being implemented (including repair/review and test gates), the test agent prepares leaf N+1 in
-its own restricted workspace. The first leaf's tests run before its implementation. Future test
+Test generation uses a one-leaf pipeline in this same stable topological order: within one
+top-level requirement, while leaf N is being implemented (including repair/review and test gates),
+the test agent prepares leaf N+1 in its own restricted workspace. Across top-level requirements,
+preparation of the first leaf waits for the preceding implementation commit and snapshot refresh;
+it does not overlap that implementation. The first leaf's tests run before its implementation. Future test
 files, traceability changes and local test commits remain private until leaf N passes all required
 gates and its authoritative implementation checkpoint is complete. Only then does the runner await
 and promote leaf N+1's validated tests, checkpoint them, and start its implementation from the
 latest application state. The prefetched test agent's Git handoff is a preparation-time snapshot;
-it is explicitly told that prerequisites may still be under implementation. There is at most one
+when preparation overlaps implementation within a group, it is told that prerequisites may still
+be unfinished. There is at most one
 upcoming test job, not speculative implementation or reordering of dependent leaves. A current
 implementation's retryable test failures leave prefetched tests staged throughout the existing
 three attempts, test review and final attempt. Only a terminal run failure cancels unfinished
 prefetch work; a prefetch failure logs its own leaf/phase and prevents
 that leaf's implementation. Pipeline preparation/readiness/wait/promotion/cancellation are logged
 as `[codex][pipeline]` events. Authoritative tests and Git checkpoints remain strictly ordered.
-The frozen template includes only the required Playwright dependency packages. Test workspaces
+Within `node_modules`, each frozen snapshot includes only the required Playwright packages. Test workspaces
 link to this read-only tooling rather than live application dependencies, so concurrent `npm ci`
 cannot break discovery. Their local Playwright configuration is copied from the initial template,
 including its original `use.baseURL` contract. Prompts require relative navigation such as

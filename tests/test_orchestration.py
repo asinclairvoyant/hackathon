@@ -145,6 +145,16 @@ class RequirementContextTests(unittest.TestCase):
         test_prompt = main._test_prompt(current, Path("/requirements"), [], Path("/skills"), "handoff", specs)
         self.assertIn(".runtime/template", test_prompt)
         self.assertIn("page.goto('/')", test_prompt)
+        boundary_prompt = main._test_prompt(
+            current, Path("/requirements"), [], Path("/skills"), "handoff", specs,
+            implementation_snapshot=True,
+        )
+        boundary_instructions = main._test_developer_instructions(
+            Path("/skills"), implementation_snapshot=True,
+        )
+        self.assertIn("copy of product files in this workspace", boundary_prompt)
+        self.assertIn("previous top-level requirement was committed", boundary_instructions)
+        self.assertNotIn("never refreshes", boundary_instructions)
 
     def test_implementation_repair_prompts_keep_complete_case_failures(self):
         specs = main._scenario_test_specs(leaf("CURRENT"))
@@ -486,6 +496,37 @@ class PlaywrightFailureDetailTests(unittest.TestCase):
 
 
 class KernelIsolationTests(unittest.TestCase):
+    def test_boundary_snapshot_copies_completed_product_code_but_not_prior_tests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            agent, test_path = self.staged_agent(directory)
+            original = agent.output_dir
+            product = original / "backend/src/app.js"
+            product.parent.mkdir(parents=True)
+            product.write_text("completed REQ1 implementation")
+            old_test = original / "backend/test-e2e/requirements/old/scenario.spec.js"
+            old_test.parent.mkdir(parents=True)
+            old_test.write_text("prior acceptance test")
+            (original / ".env").write_text("SECRET=fake")
+            snapshot = freeze_initial_template(original, agent.requirements_dir)
+            product.write_text("in-progress REQ2 implementation")
+            workspace = prepare_agent_workspace(
+                original, agent.requirements_dir, "test", {test_path},
+                initial_template=snapshot, include_product_code=True,
+            )
+            self.assertEqual((workspace / "backend/src/app.js").read_text(),
+                             "completed REQ1 implementation")
+            self.assertEqual((workspace / ".runtime/template/backend/src/app.js").read_text(),
+                             "completed REQ1 implementation")
+            self.assertFalse((workspace / old_test.relative_to(original)).exists())
+            self.assertFalse((workspace / ".env").exists())
+            self.assertFalse((workspace / "requirements/requirements.yaml").exists())
+            isolated = object.__new__(IsolatedAgent)
+            isolated.workspace, isolated.role, isolated.test_files = workspace, "test", {test_path}
+            isolated.baseline = isolated._snapshot()
+            (workspace / "backend/src/app.js").write_text("unauthorized edit")
+            with self.assertRaisesRegex(RuntimeError, "outside its leaf scope"):
+                isolated._changed_files(isolated._snapshot())
+
     def test_all_test_sessions_read_same_startup_snapshot_not_later_product_changes(self):
         with tempfile.TemporaryDirectory() as directory:
             agent, test_path = self.staged_agent(directory)
@@ -836,7 +877,11 @@ class PipelinedWorkflowTests(unittest.TestCase):
             output.mkdir()
             requirements.mkdir()
             # Deliberately not topological in the YAML: execution must be A, B, C.
-            nodes = [leaf("C", ["B"]).subtree, leaf("B", ["A"]).subtree, leaf("A").subtree]
+            # A and B share a top-level group; C starts the next group.
+            nodes = [
+                {"id": "REQ2", "children": [leaf("C", ["B"]).subtree]},
+                {"id": "REQ1", "children": [leaf("B", ["A"]).subtree, leaf("A").subtree]},
+            ]
             (requirements / "requirements.yaml").write_text(yaml.safe_dump({"id": "ROOT", "children": nodes}))
             modules = main.load_root_modules(requirements)
             if resume_completed:
@@ -848,11 +893,23 @@ class PipelinedWorkflowTests(unittest.TestCase):
             head = ["baseline"]
             counter = [0]
             gate_counts = {}
+            snapshot_count = [0]
+
+            def freeze(output_dir, requirements_dir):
+                snapshot_count[0] += 1
+                snapshot = root / f"snapshot-{snapshot_count[0]}"
+                events.append(("snapshot", snapshot_count[0], head[0]))
+                return snapshot
 
             def prepare(output, requirements, role, test_files, **kwargs):
                 counter[0] += 1
                 workspace = root / f"{role}-{counter[0]}"
                 workspace.mkdir()
+                if role == "test":
+                    node = next(module.node_id for module in modules
+                                if {spec.test_file for spec in main._scenario_test_specs(module)} == test_files)
+                    events.append(("test_workspace", node,
+                                   kwargs.get("initial_template"), kwargs.get("include_product_code")))
                 return workspace
 
             class Agent:
@@ -870,6 +927,8 @@ class PipelinedWorkflowTests(unittest.TestCase):
 
                 def run(self, prompt, *, sync=True):
                     events.append(("run", self.role, self.node, self.authorize_commit))
+                    if self.role == "test":
+                        events.append(("test_prompt", self.node, prompt))
                     if self.role == "test-review":
                         events.append(("review_prompt", self.node, prompt))
                     if self.role == "test":
@@ -959,7 +1018,7 @@ class PipelinedWorkflowTests(unittest.TestCase):
                 }
 
             with patch.object(main, "_prepare_checkpoint_repo"), patch.object(main, "_ensure_dependencies", return_value=set()), patch.object(main, "_ensure_playwright_browser"), \
-                patch.object(main, "freeze_initial_template", return_value=root), \
+                patch.object(main, "freeze_initial_template", side_effect=freeze), \
                 patch.object(main, "_head", side_effect=lambda *args: head[0]), patch.object(main, "_git_handoff", side_effect=lambda *args: head[0]), \
                 patch.object(main, "prepare_agent_workspace", side_effect=prepare), patch.object(main, "IsolatedAgent", Agent), \
                 patch.object(main, "_validate_playwright_discovery"), patch.object(main, "_assert_test_phase_scope"), \
@@ -983,6 +1042,27 @@ class PipelinedWorkflowTests(unittest.TestCase):
         self.assertIn(("promote", "B", "implement A"), events)
         self.assertEqual([event[1] for event in events if event[0] == "checkpoint"],
                          ["tests A", "implement A", "tests B", "implement B", "tests C", "implement C"])
+
+    def test_top_level_boundary_waits_for_commit_then_refreshes_test_code(self):
+        events, error, _ = self.exercise()
+        self.assertIsNone(error)
+        snapshots = [event for event in events if event[0] == "snapshot"]
+        self.assertEqual([(event[1], event[2]) for event in snapshots],
+                         [(1, "baseline"), (2, "implement B")])
+        test_workspaces = [event for event in events if event[0] == "test_workspace"]
+        self.assertEqual([(event[1], event[2].name, event[3]) for event in test_workspaces], [
+            ("A", "snapshot-1", False),
+            ("B", "snapshot-1", False),
+            ("C", "snapshot-2", True),
+        ])
+        self.assertLess(events.index(("checkpoint", "implement B")),
+                        events.index(test_workspaces[2]))
+        self.assertLess(events.index(test_workspaces[2]), events.index(("generated", "C")))
+        b_prompt = next(event[2] for event in events if event[:2] == ("test_prompt", "B"))
+        c_prompt = next(event[2] for event in events if event[:2] == ("test_prompt", "C"))
+        self.assertIn("preceding leaf may still be under implementation", b_prompt)
+        self.assertNotIn("preceding leaf may still be under implementation", c_prompt)
+        self.assertIn("copy of product files in this workspace", c_prompt)
 
     def test_resume_reuses_current_tests_and_starts_next_prefetch(self):
         events, error, _ = self.exercise(resume_completed=1)

@@ -162,7 +162,7 @@ def _copy_test_tooling(source: Path, target: Path) -> None:
 
 
 def freeze_initial_template(output_dir: Path, requirements_dir: Path) -> Path:
-    """One sanitized startup snapshot, never refreshed from later implementation turns."""
+    """Freeze a sanitized application snapshot for one top-level requirement group."""
     snapshot = Path(tempfile.mkdtemp(prefix="arcbench-initial-template-"))
     for relative in sorted(git_files(output_dir)):
         source = output_dir / relative
@@ -182,6 +182,19 @@ def initial_template_path(workspace: Path) -> Path | None:
     return Path(json.loads(metadata.read_text())["path"]) if metadata.is_file() else None
 
 
+def _test_snapshot_product_path(path: str) -> bool:
+    name = Path(path).name
+    return (
+        not path.startswith((
+            ".arc/", ".codex/", ".runtime/", "backend/test-e2e/",
+            "backend/node_modules/", "frontend/node_modules/", "requirements/",
+        ))
+        and name not in {".env", ".gitignore"}
+        and not name.startswith(".env.")
+        and name.lower() not in {"requirements.yaml", "requirements.yml"}
+    )
+
+
 def prepare_agent_workspace(
     output_dir: Path,
     requirements_dir: Path,
@@ -189,6 +202,7 @@ def prepare_agent_workspace(
     test_files: set[str],
     *,
     initial_template: Path | None = None,
+    include_product_code: bool = False,
 ) -> Path:
     workspace = Path(tempfile.mkdtemp(prefix=f"arcbench-{role}-"))
     # Do not grant runtime directories which contain the authoritative project.
@@ -205,6 +219,7 @@ def prepare_agent_workspace(
         paths = {
             path for path in paths
             if path.startswith(".codex/skills/") or path == ".gitignore" or path in test_files
+            or (include_product_code and _test_snapshot_product_path(path))
         }
     else:
         source_dir = output_dir
@@ -243,7 +258,8 @@ class IsolatedAgent:
     """One persistent Codex thread in a restricted worker process.
 
     The authoritative project is never accessible to the worker. Synchronization
-    is performed by the trusted runner between turns; tests see only frozen startup code.
+    is performed by the trusted runner between turns; test workspaces receive only
+    a frozen snapshot, refreshed at top-level requirement boundaries.
     """
 
     def __init__(self, workspace: Path, output_dir: Path, requirements_dir: Path, role: str, test_files: set[str], model: str | None, instructions: str, *, requirement_nodes: dict[str, dict[str, object]] | None = None):
