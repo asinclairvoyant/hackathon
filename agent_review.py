@@ -1,4 +1,4 @@
-"""A native Codex dynamic tool for one bounded, runner-owned test review."""
+"""A native Codex dynamic tool for bounded, runner-owned test reviews."""
 from __future__ import annotations
 
 import json
@@ -16,10 +16,12 @@ REVIEW_TOOL = {
     "type": "function",
     "name": REVIEW_TOOL_NAME,
     "description": (
-        "Request the single independent test review for the current leaf when a test appears "
+        "Request independent test review for the current leaf when a test appears "
         "to contradict its scenario or the frozen test runtime contract. Include concrete evidence. "
-        "This ends the current implementation turn. After review only one implementation attempt "
-        "remains, whether or not the reviewer changes tests. Never edit protected tests yourself."
+        "This ends the current implementation turn. The runner tracks the four counted turns; "
+        "only a first-turn request before any gate is free. Review may be requested again on a "
+        "later implementation turn, but a request on the final counted turn exits without "
+        "running the reviewer. Never edit protected tests yourself."
     ),
     "inputSchema": {
         "type": "object",
@@ -54,12 +56,11 @@ class TestReviewControl:
         self.requirement_nodes = requirement_nodes or {}
         self.thread_id: str | None = None
         self.enabled = False
-        self.used = False
         self.request: dict[str, Any] | None = None
         self.requested = Event()
 
     def begin_turn(self, allowed: bool) -> None:
-        self.enabled = self.role == "implement" and allowed and not self.used
+        self.enabled = self.role == "implement" and allowed
         self.request = None
         self.requested.clear()
 
@@ -94,9 +95,9 @@ class TestReviewControl:
         if params.get("tool") != REVIEW_TOOL_NAME or params.get("threadId") != self.thread_id:
             return self.response(False, error="Unknown tool or wrong thread")
         if self.request is not None:
-            return self.response(True, accepted=True, already_requested=True, remaining_attempts=1)
+            return self.response(True, accepted=True, already_requested=True)
         if not self.enabled:
-            return self.response(False, error="Test review is unavailable: already used, wrong role, or commit phase")
+            return self.response(False, error="Test review is unavailable for this role or commit phase")
         arguments = params.get("arguments")
         if not isinstance(arguments, dict) or set(arguments) != {"reason", "evidence"}:
             return self.response(False, error="Expected reason and evidence only")
@@ -107,13 +108,12 @@ class TestReviewControl:
                 or not isinstance(params.get("turnId"), str) or not params["turnId"]):
             return self.response(False, error="Invalid review reason, evidence or turn ID")
         self.request = {"reason": reason.strip(), "evidence": evidence, "turn_id": params["turnId"]}
-        self.used = True
         self.enabled = False
         print(f"[codex][test-review-request] thread={self.thread_id} "
               f"reason={json.dumps(reason.strip())} evidence={json.dumps(evidence)}", file=sys.stderr, flush=True)
         self.requested.set()
-        return self.response(True, accepted=True, remaining_attempts=1,
-                             instruction="Stop work now; the runner will review tests, then give one final attempt")
+        return self.response(True, accepted=True,
+                             instruction="Stop work now; the runner will review only if a counted opportunity remains")
 
 
 def run_reviewable_turn(thread: Any, client: Any, control: TestReviewControl, prompt: str, run: Any) -> Any:

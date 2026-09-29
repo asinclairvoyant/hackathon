@@ -158,7 +158,8 @@ class RequirementContextTests(unittest.TestCase):
                 self.assertIn(path, prompt)
             self.assertIn("backend/test-e2e/**/*.spec.js", prompt)
             self.assertIn("request_test_review", prompt)
-        self.assertIn("already been consumed", prompts[-1])
+        self.assertIn("four counted turns", prompts[-1])
+        self.assertIn("request review on any implementation turn", prompts[-1])
         self.assertIn("review findings", prompts[-1])
         test_prompt = main._test_prompt(current, Path("/requirements"), [], Path("/skills"), "handoff", specs)
         self.assertIn(".runtime/template", test_prompt)
@@ -644,7 +645,6 @@ class KernelIsolationTests(unittest.TestCase):
         agent.workspace, agent.output_dir, agent.requirements_dir = workspace, original, requirements
         agent.role, agent.test_files, agent.authorize_commit = "test", {test_path}, True
         agent.commit_message, agent.pending_snapshot = None, None
-        agent.review_available = False
         agent.baseline = agent._snapshot()
 
         def turn(payload):
@@ -764,7 +764,8 @@ class KernelIsolationTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
-    def exercise(self, gate_results: list[bool], *, request_on_attempt: int | None = None, request_again=False):
+    def exercise(self, gate_results: list[bool], *, request_on_attempt: int | None = None,
+                 request_on_attempts: set[int] | None = None):
         events: list[tuple[str, bool]] = []
         self.review_prompts = []
         self.implement_prompts = []
@@ -795,7 +796,6 @@ class WorkflowTests(unittest.TestCase):
                     self.test_files = test_files
                     self.authorize_commit = role == "test"
                     self.commit_message = None
-                    self.review_available = role == "implement"
                     self.attempts = 0
 
                 def run(self, prompt, *, sync=True):
@@ -812,7 +812,10 @@ class WorkflowTests(unittest.TestCase):
                     request = None
                     if self.role == "implement" and not self.authorize_commit:
                         self.attempts += 1
-                        if self.attempts == request_on_attempt or (request_again and not self.review_available):
+                        requested_turns = (request_on_attempts or set()) | (
+                            {request_on_attempt} if request_on_attempt is not None else set()
+                        )
+                        if self.attempts in requested_turns:
                             request = {"reason": "Test hardcodes the wrong port", "evidence": ["test uses 5173; config uses 3000"]}
                     return SimpleNamespace(error=None, test_review_request=request, final_response="review findings")
 
@@ -849,29 +852,34 @@ class WorkflowTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual(events, [("test", True), ("implement", False), ("implement", True)])
 
-    def test_three_failures_review_then_one_final_implementation(self):
-        events, error = self.exercise([False, False, False, True])
+    def test_two_failed_gates_trigger_one_automatic_review(self):
+        events, error = self.exercise([False, False, True])
         self.assertIsNone(error)
         self.assertEqual(events, [("test", True), ("implement", False), ("implement", False),
-            ("implement", False), ("test-review", False), ("refresh", False), ("implement", False), ("implement", True)])
-        self.assertIn("latest-error-3", self.review_prompts[0])
+            ("test-review", False), ("refresh", False), ("implement", False), ("implement", True)])
+        self.assertIn("latest-error-2", self.review_prompts[0])
         self.assertNotIn("latest-error-1", self.review_prompts[0])
-        self.assertNotIn("latest-error-2", self.review_prompts[0])
         self.assertIn("latest-error-1", self.implement_prompts[1])
-        self.assertNotIn("latest-error-1", self.implement_prompts[2])
         self.assertIn("latest-error-2", self.implement_prompts[2])
-        self.assertIn("latest-error-3", self.implement_prompts[3])
-        self.assertNotIn("latest-error-2", self.implement_prompts[3])
-        self.assertIn("FILE: prior.spec.js", self.implement_prompts[3])
-        self.assertNotIn("gate report", self.implement_prompts[3])
+        self.assertNotIn("latest-error-1", self.implement_prompts[2])
+        self.assertIn("FILE: prior.spec.js", self.implement_prompts[2])
+        self.assertNotIn("gate report", self.implement_prompts[2])
 
     def test_fourth_failure_never_authorizes_commit(self):
         events, error = self.exercise([False, False, False, False])
         self.assertIsNotNone(error)
-        self.assertIn("4 implementation attempts", str(error))
+        self.assertIn("4 counted implementation attempts", str(error))
+        self.assertEqual(events.count(("test-review", False)), 1)
         self.assertNotIn(("implement", True), events)
 
-    def test_tool_request_before_first_gate_reviews_then_one_final_attempt(self):
+    def test_first_turn_review_is_free_and_leaves_four_gates(self):
+        events, error = self.exercise([False, False, False, True], request_on_attempt=1)
+        self.assertIsNone(error)
+        self.assertEqual(events.count(("implement", False)), 5)
+        self.assertEqual(events.count(("test-review", False)), 2)
+        self.assertIn(("implement", True), events)
+
+    def test_tool_request_before_first_gate_reviews_then_continues(self):
         events, error = self.exercise([True], request_on_attempt=1)
         self.assertIsNone(error)
         self.assertEqual(events, [("test", True), ("implement", False), ("test-review", False),
@@ -880,33 +888,57 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("Test hardcodes the wrong port", self.review_prompts[0])
         self.assertNotIn("The runner's most recent failure report", self.implement_prompts[1])
 
-    def test_tool_request_after_one_failed_gate_skips_remaining_normal_attempts(self):
-        events, error = self.exercise([False, True], request_on_attempt=2)
-        self.assertIsNone(error)
-        self.assertEqual(events.count(("implement", False)), 3)
-        self.assertEqual(events.count(("test-review", False)), 1)
-        self.assertIn("latest-error-1", self.review_prompts[0])
-        self.assertIn("Test hardcodes the wrong port", self.review_prompts[0])
-        self.assertIn("latest-error-1", self.implement_prompts[-1])
-        self.assertIn("FILE: prior.spec.js", self.implement_prompts[-1])
-
-    def test_tool_requested_review_final_failure_exits_without_extra_attempts(self):
-        events, error = self.exercise([False], request_on_attempt=1)
-        self.assertIn("2 implementation attempts", str(error))
-        self.assertEqual(events.count(("implement", False)), 2)
-        self.assertNotIn(("implement", True), events)
-
-    def test_second_review_request_after_review_never_restarts_budget(self):
-        events, error = self.exercise([], request_on_attempt=1, request_again=True)
-        self.assertIn("second review is forbidden", str(error))
-        self.assertEqual(events.count(("test-review", False)), 1)
-        self.assertEqual(events.count(("implement", False)), 2)
-
-    def test_third_attempt_request_still_has_only_one_final_attempt(self):
-        events, error = self.exercise([False, False, True], request_on_attempt=3)
+    def test_tool_request_breaks_consecutive_failed_gate_streak(self):
+        events, error = self.exercise([False, False, True], request_on_attempt=2)
         self.assertIsNone(error)
         self.assertEqual(events.count(("implement", False)), 4)
         self.assertEqual(events.count(("test-review", False)), 1)
+        self.assertIn("latest-error-1", self.review_prompts[0])
+        self.assertIn("Test hardcodes the wrong port", self.review_prompts[0])
+        self.assertIn("latest-error-1", self.implement_prompts[2])
+        self.assertIn("FILE: prior.spec.js", self.implement_prompts[2])
+
+    def test_two_new_failures_after_tool_request_trigger_automatic_review(self):
+        events, error = self.exercise([False, False, False], request_on_attempt=2)
+        self.assertIn("4 counted implementation attempts", str(error))
+        self.assertEqual(events.count(("implement", False)), 4)
+        self.assertEqual(events.count(("test-review", False)), 2)
+        self.assertIn("latest-error-3", self.review_prompts[-1])
+        self.assertNotIn("latest-error-1", self.review_prompts[-1])
+
+    def test_first_turn_review_then_four_failed_gates_exhausts_budget(self):
+        events, error = self.exercise([False, False, False, False], request_on_attempt=1)
+        self.assertIn("4 counted implementation attempts", str(error))
+        self.assertEqual(events.count(("implement", False)), 5)
+        self.assertNotIn(("implement", True), events)
+
+    def test_multiple_manual_reviews_are_allowed_but_consume_later_turns(self):
+        events, error = self.exercise([False, True], request_on_attempts={1, 2, 3})
+        self.assertIsNone(error)
+        self.assertEqual(events.count(("implement", False)), 5)
+        self.assertEqual(events.count(("test-review", False)), 3)
+        self.assertIn(("implement", True), events)
+
+    def test_review_on_final_counted_turn_skips_reviewer_and_exits(self):
+        events, error = self.exercise([], request_on_attempts={1, 2, 3, 4, 5})
+        self.assertIn("Final counted review request", str(error))
+        self.assertEqual(events.count(("implement", False)), 5)
+        self.assertEqual(events.count(("test-review", False)), 4)
+        self.assertNotIn(("implement", True), events)
+        self.assertIn("final counted opportunity", self.implement_prompts[-1])
+
+    def test_final_review_request_after_failed_gates_also_skips_reviewer(self):
+        events, error = self.exercise([False, False, False], request_on_attempt=4)
+        self.assertIn("Final counted review request", str(error))
+        self.assertEqual(events.count(("implement", False)), 4)
+        self.assertEqual(events.count(("test-review", False)), 1)  # Earlier automatic review only.
+        self.assertNotIn(("implement", True), events)
+
+    def test_third_turn_request_can_follow_automatic_review(self):
+        events, error = self.exercise([False, False, True], request_on_attempt=3)
+        self.assertIsNone(error)
+        self.assertEqual(events.count(("implement", False)), 4)
+        self.assertEqual(events.count(("test-review", False)), 2)
 
 
 class PipelinedWorkflowTests(unittest.TestCase):
@@ -967,7 +999,6 @@ class PipelinedWorkflowTests(unittest.TestCase):
                     if role == "test-review":
                         events.append(("review_nodes", self.node, set(kwargs["requirement_nodes"])))
                     self.authorize_commit, self.commit_message = role == "test", None
-                    self.review_available = role == "implement"
                     self.attempts = 0
 
                 def run(self, prompt, *, sync=True):
@@ -1052,7 +1083,7 @@ class PipelinedWorkflowTests(unittest.TestCase):
                 gate_counts[module.node_id] = count
                 passed = module.node_id != "A" or count > gate_failures
                 events.append(("gate", module.node_id, count, passed))
-                if len(args) == 5:
+                if len(args) >= 5 and args[4]:
                     events.append(("gate_reviewed", module.node_id, [item.node_id for item in args[4]]))
                 return passed, "gate report"
 
@@ -1170,7 +1201,7 @@ class PipelinedWorkflowTests(unittest.TestCase):
 
     def test_final_fourth_gate_failure_never_promotes_prefetched_tests(self):
         events, error, _ = self.exercise(gate_failures=4)
-        self.assertIn("4 implementation attempts", str(error))
+        self.assertIn("4 counted implementation attempts", str(error))
         self.assertEqual(events.count(("run", "implement", "A", False)), 4)
         self.assertNotIn(("run", "implement", "A", True), events)
         self.assertFalse(any(event[0] == "promote" and event[1] == "B" for event in events))

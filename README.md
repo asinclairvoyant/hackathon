@@ -96,12 +96,16 @@ Implementation developer, initial-task and repair prompts explicitly forbid chan
 `backend/playwright.config.js`, `backend/src/database/prepare_e2e.js`,
 `backend/src/database/test_harness.js`, and every `backend/test-e2e/**/*.spec.js` file.
 
-Before review, the implementation agent can call the native Codex dynamic tool
+On any implementation turn, the implementation agent can call the native Codex dynamic tool
 `request_test_review(reason, evidence)` to report a concrete contradiction between a test and its
 scenario or runtime contract. The worker interrupts the implementation turn and returns the request
-to the runner; requesting review cannot authorize test edits or a commit. Alternatively, after
-three failed implementation gates the runner triggers review automatically. Each leaf has exactly
-one review regardless of the trigger. An independent review session may correct the current
+to the runner; requesting review cannot authorize test edits or a commit. Each leaf has up to four
+counted implementation turns: a runner gate or an explicit review request consumes one. If the
+very first turn requests review before any runner gate, that request is free once and four counted
+turns remain. After two consecutive failed implementation gates with no intervening review request,
+the runner also triggers one automatic review
+without using a counted turn. Explicit review requests can recur on later turns; neither kind of
+review resets the budget. An independent review session may correct the current
 leaf's tests and tests for previously completed leaves. Its initial prompt contains only the
 latest failed gate attempt and any implementation-agent review reason; if review is requested
 before a gate fails, there is no runner error report. Every failed Playwright case in that attempt
@@ -115,12 +119,11 @@ It selects relevant test files in its isolated workspace and calls `read_require
 read authoritative YAML for selected current or completed leaves; the tool cannot return future
 leaves. Future-leaf tests and test infrastructure remain protected. The reviewer logs changed
 test paths. Scope, structure and discovery are revalidated, and any changed earlier leaf is
-forced into the final implementation gate, then the original implement session
-receives exactly ONE final attempt, even if review changes nothing. This is attempt 2, 3 or 4 when
-review is requested during attempt 1, 2 or 3 respectively; automatic review still yields attempt 4.
-Further review requests are denied, and another failure ends the run. Accepted handoffs never
+forced into subsequent implementation gates, then the original implement session continues
+while counted turns remain, even if review changes nothing. A review request on the final counted
+turn exits immediately without running the reviewer. Accepted handoffs never
 trigger connection recovery that resumes implementation before review. Reviewer findings are
-included in the final implementation prompt. Only after all required
+included in the next implementation prompt. Only after all required
 gates pass is the implementation commit authorized; content changes during authorization are
 rejected. There is no post-commit test run.
 

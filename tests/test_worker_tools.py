@@ -88,18 +88,18 @@ class NativeToolIntegrationTests(unittest.TestCase):
                     self.assertIsNone(result.error)
                     self.assertEqual(result.test_review_request["reason"], "Test URL contradicts frozen runtime")
                     self.assertIn("request_test_review", json.dumps(requests[0]["tools"]))
-                    # Even a second real tool call on the same SDK thread cannot buy another review.
-                    agent.review_available = False
+                    # A later implementation turn on the same SDK thread may request review again.
                     mode["emit_tool"] = True
                     with ThreadPoolExecutor(max_workers=1) as executor:
-                        future = executor.submit(agent.run, "Final opportunity; review has already happened.")
+                        future = executor.submit(agent.run, "Request another review on this later turn.")
                         try:
                             final_result = future.result(timeout=20)
                         finally:
                             if not future.done():
                                 agent.abort()
                     self.assertIsNone(final_result.error)
-                    self.assertIsNone(final_result.test_review_request)
+                    self.assertEqual(final_result.test_review_request["reason"],
+                                     "Test URL contradicts frozen runtime")
                 finally:
                     agent.close()
         finally:

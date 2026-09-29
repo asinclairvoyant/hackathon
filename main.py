@@ -31,19 +31,21 @@ PROTECTED_TEST_INFRASTRUCTURE_FILES = (
 )
 
 
-def _implementation_test_policy(*, review_available: bool = True) -> str:
+def _implementation_test_policy() -> str:
     paths = "\n".join(f"- {path}" for path in PROTECTED_TEST_INFRASTRUCTURE_FILES)
     review = (
         "You may call request_test_review(reason, evidence) when concrete evidence shows a test "
         "contradicts the scenario or the test runtime contract. The tool ends this turn and asks "
-        "the runner for the leaf's single independent review. After review there is exactly ONE "
-        "final implementation attempt, even if no tests are changed. Otherwise three failed "
-        "implementation gates trigger review automatically. A review never resets the retry budget. "
+        "the runner for independent review. You may request review on any implementation turn, "
+        "including after an earlier review. Each turn otherwise ends with a runner test gate. "
+        "There are four counted turns total: each gate or requested review consumes one, except "
+        "a review requested on the very first turn before any gate, which is free once. "
+        "After two consecutive failed gates with no intervening review request, the runner also "
+        "triggers one automatic review without consuming "
+        "a turn. Reviews do not reset the counted-turn budget. "
+        "A review request on the final counted turn exits without running the reviewer. "
         "Do not request review just because implementation is incomplete. Stop editing, testing "
         "and committing immediately after requesting it."
-        if review_available else
-        "The single test review has already been consumed. Do not call request_test_review again. "
-        "This is the ONE final implementation attempt; another failure ends the run."
     )
     return (
         "Protected test infrastructure: NEVER edit, delete, rename, bypass or replace these files:\n"
@@ -431,7 +433,7 @@ def _test_review_developer_instructions(skills_dir: Path) -> str:
     return textwrap.dedent(
         f"""
         You are an independent test-review agent for one ARC-Bench requirement leaf. You are
-        invoked after an implementation agent's explicit review request or three failed gates.
+        invoked after an implementation agent's explicit review request or two consecutive failed gates.
         Determine whether the current or a previously completed
         leaf's acceptance tests faithfully encode the supplied scenarios, seed fixtures, and
         observable product behavior. A failing test is not automatically a bad test.
@@ -716,7 +718,7 @@ def _test_review_prompt(
     return textwrap.dedent(
         f"""
         Review the acceptance tests implicated by the failure of current leaf {module.node_id}.
-        This review was triggered by an implementation-agent request or three failed gates.
+        This review was triggered by an implementation-agent request or two consecutive failed gates.
 
         {failure_section}
 
@@ -1747,10 +1749,10 @@ def _post_review_repair_prompt(
     return textwrap.dedent(
         f"""
         An independent test-review agent has now assessed the current leaf tests, either at your
-        request or after three failed gates. It may have corrected tests that contradicted the
-        requirement or seed fixtures. This is your ONE final implementation opportunity.
+        request or after two consecutive failed gates. It may have corrected tests that contradicted the
+        requirement or seed fixtures. Continue within the runner's remaining counted-turn budget.
 
-        {_implementation_test_policy(review_available=False)}
+        {_implementation_test_policy()}
 
         Independent review findings (read the updated tests as well):
         ```text
@@ -2269,17 +2271,24 @@ def implement_modules(
                 _top_level_requirement_id(module) == _top_level_requirement_id(modules[position + 1])
             ):
                 pipeline.start(modules[position + 1], completed_modules, concurrent_implementation=True)
-            # Up to three attempts before review, or an earlier explicit tool request;
-            # the single review is always followed by just one final attempt.
-            max_attempts = 3
+            # Four counted implementation turns. Only a first-turn review request
+            # before any gate is free; the one automatic review is also uncounted.
+            max_attempts = 4
+            counted_attempts = 0
+            implementation_turn = 0
+            failed_gates = 0
+            consecutive_failed_gates = 0
+            auto_reviewed = False
+            review_count = 0
             test_report = ""
             latest_review_details: list[str] = []
             latest_failure_report = ""
             tests_passed = False
-            review_request = None
             reviewed_modules: list[RequirementModule] = []
-            for attempt in range(1, max_attempts + 1):
-                if attempt == 1:
+            next_review_feedback: str | None = None
+            while counted_attempts < max_attempts:
+                implementation_turn += 1
+                if implementation_turn == 1:
                     prompt = _module_prompt(
                         module,
                         requirements_dir,
@@ -2288,16 +2297,27 @@ def implement_modules(
                         _git_handoff(output_dir),
                         test_specs,
                     )
+                elif next_review_feedback is not None:
+                    prompt = _post_review_repair_prompt(
+                        latest_failure_report, test_specs, next_review_feedback, reviewed_modules,
+                    )
+                    next_review_feedback = None
                 else:
                     prompt = _repair_prompt(latest_failure_report, test_specs)
-                    print(
-                        f"[codex] Repairing {module.node_id} after failed scenario tests "
-                        f"({attempt}/{max_attempts})",
-                        flush=True,
-                    )
+                if implementation_turn > 1:
+                    print(f"[codex] Continuing implementation of {module.node_id} "
+                          f"(counted opportunities used={counted_attempts}/{max_attempts})", flush=True)
+                final_turn_warning = (
+                    " This is the final counted opportunity: a review request will exit without "
+                    "running the reviewer."
+                    if counted_attempts == max_attempts - 1 else ""
+                )
+                prompt = (f"Implementation turn {implementation_turn}; counted opportunities used "
+                          f"{counted_attempts}/{max_attempts}. This turn must end in either a "
+                          f"runner gate or a test-review request.{final_turn_warning}\n\n" + prompt)
 
                 _set_failure_context(
-                    stage=f"implementation_attempt_{attempt}",
+                    stage=f"implementation_attempt_{implementation_turn}",
                     node_id=module.node_id,
                     phase="implement",
                 )
@@ -2314,41 +2334,63 @@ def implement_modules(
                 _assert_protected_test_infrastructure(output_dir, protected_infrastructure)
 
                 review_request = getattr(result, "test_review_request", None)
+                free_initial_review = review_request is not None and implementation_turn == 1
+                if not free_initial_review:
+                    counted_attempts += 1
+                print(f"[codex][implementation-budget] node={module.node_id} "
+                      f"turn={implementation_turn} counted={counted_attempts}/{max_attempts} "
+                      f"action={'review-request' if review_request is not None else 'gate'} "
+                      f"free_initial_review={free_initial_review}", flush=True)
                 if review_request is not None:
-                    implementation_thread.review_available = False
-                    print(f"[codex][test-review] node={module.node_id} trigger=tool attempt={attempt} "
+                    consecutive_failed_gates = 0
+                    if counted_attempts == max_attempts:
+                        _set_failure_context(
+                            stage="implementation_review_budget_exhausted",
+                            node_id=module.node_id,
+                            phase="implement",
+                        )
+                        print(f"[codex][test-review] node={module.node_id} skipped=true "
+                              f"reason=final-counted-opportunity turn={implementation_turn}", flush=True)
+                        raise RuntimeError(
+                            f"Final counted review request for {module.node_id} was not run: "
+                            f"all {max_attempts} counted implementation opportunities are exhausted"
+                        )
+                    review_trigger = "tool"
+                    print(f"[codex][test-review] node={module.node_id} trigger=tool turn={implementation_turn} "
                           f"request={json.dumps(review_request, ensure_ascii=False)}", flush=True)
-                    break
+                else:
+                    _set_failure_context(
+                        stage=f"scenario_test_gate_attempt_{implementation_turn}",
+                        node_id=module.node_id,
+                        phase="implement",
+                    )
+                    _ensure_dependencies(output_dir)
+                    attempt_review_details: list[str] = []
+                    tests_passed, test_report = _run_requirement_gates(
+                        output_dir, module, completed_modules, test_specs,
+                        implementation_start_head, impact_files, reviewed_modules, attempt_review_details,
+                    )
+                    if tests_passed:
+                        break
+                    failed_gates += 1
+                    consecutive_failed_gates += 1
+                    latest_review_details = attempt_review_details
+                    latest_failure_report = "\n\n".join(attempt_review_details)
+                    _log_test_attempt_failure(
+                        output_dir, skills_dir, module, counted_attempts, max_attempts, test_report,
+                    )
+                    review_trigger = None
+                    if consecutive_failed_gates == 2 and not auto_reviewed:
+                        review_trigger = "two-consecutive-failed-gates"
+                        auto_reviewed = True
+                        consecutive_failed_gates = 0
 
-                _set_failure_context(
-                    stage=f"scenario_test_gate_attempt_{attempt}",
-                    node_id=module.node_id,
-                    phase="implement",
-                )
-                _ensure_dependencies(output_dir)
-                attempt_review_details: list[str] = []
-                tests_passed, test_report = _run_requirement_gates(
-                    output_dir, module, completed_modules, test_specs,
-                    implementation_start_head, impact_files, None, attempt_review_details,
-                )
-                if tests_passed:
-                    break
-                latest_review_details = attempt_review_details
-                latest_failure_report = "\n\n".join(attempt_review_details)
-                _log_test_attempt_failure(
-                    output_dir,
-                    skills_dir,
-                    module,
-                    attempt,
-                    max_attempts,
-                    test_report,
-                )
-
-            if not tests_passed:
-                implementation_thread.review_available = False
+                if review_trigger is None:
+                    continue
+                review_count += 1
                 print(
-                    f"[codex] Reviewing tests for {module.node_id} after {attempt} implementation "
-                    f"attempt(s); trigger={'tool' if review_request is not None else 'three-failed-gates'}",
+                    f"[codex] Reviewing tests for {module.node_id} after {implementation_turn} implementation "
+                    f"turn(s); trigger={review_trigger}; review={review_count}",
                     flush=True,
                 )
                 _set_failure_context(
@@ -2408,75 +2450,27 @@ def implement_modules(
                     f"[codex][test-review] node={module.node_id} changed_tests={sorted(reviewed_paths)}",
                     flush=True,
                 )
-                reviewed_modules = [
+                newly_reviewed = [
                     item for item in completed_modules
                     if reviewed_paths & {spec.test_file for spec in _scenario_test_specs(item)}
                 ]
-                for reviewed_module in reviewed_modules:
+                for reviewed_module in newly_reviewed:
                     reviewed_specs = _scenario_test_specs(reviewed_module)
                     _validate_scenario_tests(output_dir, reviewed_module, reviewed_specs)
                     _validate_playwright_discovery(output_dir, reviewed_specs)
+                reviewed_ids = {item.node_id for item in [*reviewed_modules, *newly_reviewed]}
+                reviewed_modules = [item for item in completed_modules if item.node_id in reviewed_ids]
                 protected_hashes = _test_file_hashes(output_dir, test_specs)
                 protected_infrastructure = _protected_test_infrastructure_hashes(output_dir)
                 implementation_thread.refresh()
+                next_review_feedback = getattr(review_result, "final_response", "") or "(No written feedback.)"
 
-                final_attempt = attempt + 1
-                print(
-                    f"[codex] Final implementation attempt for {module.node_id} "
-                    f"({final_attempt}/{final_attempt}) after test review",
-                    flush=True,
+            if not tests_passed:
+                raise RuntimeError(
+                    f"No runner gate passed for {module.node_id} after {counted_attempts} counted "
+                    f"implementation attempts ({implementation_turn} total turns, "
+                    f"{failed_gates} failed gates, {review_count} reviews):\n{test_report}"
                 )
-                _set_failure_context(
-                    stage=f"implementation_attempt_{final_attempt}_after_test_review",
-                    node_id=module.node_id,
-                    phase="implement",
-                )
-                result = implementation_thread.run(
-                    _post_review_repair_prompt(
-                        latest_failure_report, test_specs,
-                        getattr(review_result, "final_response", "") or "",
-                        reviewed_modules,
-                    )
-                )
-                if getattr(result, "error", None) is not None:
-                    raise RuntimeError(
-                        f"Final implementation attempt failed on {module.node_id}: {result.error}"
-                    )
-                if getattr(result, "test_review_request", None) is not None:
-                    raise RuntimeError(f"Test review already consumed for {module.node_id}; a second review is forbidden")
-                if _head(output_dir, skills_dir) != implementation_start_head:
-                    raise RuntimeError(
-                        f"Implementation agent committed {module.node_id} before the final test gate passed"
-                    )
-                _validate_scenario_tests(output_dir, module, test_specs)
-                if _test_file_hashes(output_dir, test_specs) != protected_hashes:
-                    raise RuntimeError(
-                        f"Implementation agent modified reviewed protected tests for {module.node_id}"
-                    )
-                _assert_protected_test_infrastructure(output_dir, protected_infrastructure)
-                _set_failure_context(
-                    stage=f"scenario_test_gate_attempt_{final_attempt}_after_test_review",
-                    node_id=module.node_id,
-                    phase="implement",
-                )
-                _ensure_dependencies(output_dir)
-                tests_passed, test_report = _run_requirement_gates(
-                    output_dir, module, completed_modules, test_specs,
-                    implementation_start_head, impact_files, reviewed_modules,
-                )
-                if not tests_passed:
-                    _log_test_attempt_failure(
-                        output_dir,
-                        skills_dir,
-                        module,
-                        final_attempt,
-                        final_attempt,
-                        test_report,
-                    )
-                    raise RuntimeError(
-                        f"Scenario tests did not pass for {module.node_id} after test review and "
-                        f"{final_attempt} implementation attempts:\n{test_report}"
-                    )
 
             _emit_runtime_signal(
                 output_dir,

@@ -22,13 +22,16 @@ class ReviewToolTests(unittest.TestCase):
         params.update(kwargs)
         return control("item/tool/call", params)
 
-    def test_request_is_bounded_idempotent_and_disabled_after_review(self):
+    def test_request_is_idempotent_per_turn_and_reusable_on_later_turns(self):
         control = self.control()
         self.assertTrue(self.call(control)["success"])
         initial = control.request
         self.assertTrue(control.requested.is_set())
         self.assertTrue(self.call(control)["success"])
         self.assertIs(control.request, initial)
+        control.begin_turn(True)
+        self.assertTrue(self.call(control)["success"])
+        self.assertIsNot(control.request, initial)
         control.begin_turn(False)
         self.assertFalse(self.call(control)["success"])
         self.assertIsNone(control.request)

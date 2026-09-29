@@ -306,7 +306,6 @@ class IsolatedAgent:
         self.commit_message: str | None = None
         self.baseline = self._snapshot()
         self.pending_snapshot: dict[str, str] | None = None
-        self.review_available = role == "implement"
         self.process = subprocess.Popen(
             [sys.executable, "-u", str(Path(__file__).with_name("agent_worker.py"))],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, text=True,
@@ -360,7 +359,7 @@ class IsolatedAgent:
             raise RuntimeError("Agent has unpromoted changes from an earlier turn")
         old_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.workspace, text=True, capture_output=True, check=True).stdout.strip()
         result = self._request({"action": "run", "prompt": prompt,
-                                "review_allowed": self.role == "implement" and self.review_available and not self.authorize_commit})
+                                "review_allowed": self.role == "implement" and not self.authorize_commit})
         print(f"[codex][agent-metrics] role={self.role} duration_ms={getattr(result, 'duration_ms', None)} "
               f"usage={json.dumps(getattr(result, 'usage', None))}", flush=True)
         new_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.workspace, text=True, capture_output=True, check=True).stdout.strip()
