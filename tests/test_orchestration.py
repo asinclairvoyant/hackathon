@@ -236,6 +236,30 @@ class RequirementContextTests(unittest.TestCase):
 
 
 class RegressionGateTests(unittest.TestCase):
+    def test_current_local_and_global_keep_the_same_seed_mapping(self):
+        local = leaf("LOCAL")
+        global_only = leaf("GLOBAL")
+        current = leaf("CURRENT", index=10, total=12)
+        calls = []
+
+        def run_tests(output, specs):
+            calls.append([(spec.test_file, spec.seed_file) for spec in specs])
+            return True, "passed"
+
+        with patch.object(main, "_working_product_changes", return_value={"changed.js"}), \
+             patch.object(main, "_run_scenario_tests", side_effect=run_tests):
+            passed, _ = main._run_requirement_gates(
+                Path("/unused"), current, [local, global_only], main._scenario_test_specs(current),
+                "head", {"LOCAL": {"changed.js"}, "GLOBAL": {"unrelated.js"}},
+            )
+        self.assertTrue(passed)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual([Path(group[0][0]).parent.name for group in calls],
+                         ["current", "local", "global"])
+        for group in calls:
+            for test_file, seed_file in group:
+                self.assertEqual(seed_file, test_file.replace(".spec.js", ".seed.json"))
+
     def test_file_intersection_and_transitive_consumers(self):
         a = leaf("A")
         b = leaf("B", ["A"])
@@ -446,6 +470,7 @@ class TestReviewScopeTests(unittest.TestCase):
         self.assertEqual(set(nodes), {"PREVIOUS", "CURRENT"})
         self.assertIn("description PREVIOUS", nodes["PREVIOUS"]["yaml"])
         self.assertEqual(nodes["PREVIOUS"]["test_files"], [main._scenario_test_specs(previous)[0].test_file])
+        self.assertEqual(nodes["PREVIOUS"]["seed_files"], [main._scenario_test_specs(previous)[0].seed_file])
         self.assertNotIn(future.node_id, str(nodes))
 
     def test_scope_allows_prior_and_current_tests_but_not_future_tests(self):
@@ -458,6 +483,164 @@ class TestReviewScopeTests(unittest.TestCase):
         after[future] = "modified"
         with self.assertRaisesRegex(RuntimeError, "outside the current or completed leaf"):
             main._assert_review_scope(before, after, {previous, current})
+
+
+class ScenarioSeedTests(unittest.TestCase):
+    def test_prompt_prefers_original_shared_seed_and_only_allows_matching_optional_file(self):
+        module = leaf("REQ-1-1-1")
+        spec = main._scenario_test_specs(module)[0]
+        prompt = main._test_prompt(module, Path("/requirements"), [], Path("/skills"), "handoff", [spec])
+        instructions = main._test_developer_instructions(Path("/skills"))
+        self.assertIn(spec.seed_file, prompt)
+        self.assertIn("if so, do not write a separate seed", prompt)
+        self.assertIn("DO NOT create a separate seed file", instructions)
+        self.assertIn("an empty starter seed_db.js", prompt)
+        self.assertIn("current-leaf, local-regression, and global-regression", instructions)
+
+    def test_optional_seed_is_validated_without_requiring_it(self):
+        module = leaf("REQ-1-1-1")
+        spec = main._scenario_test_specs(module)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            test_path = root / spec.test_file
+            test_path.parent.mkdir(parents=True)
+            test_path.write_text("const {test}=require('@playwright/test'); test('first',()=>{});\n")
+            main._validate_scenario_tests(root, module, [spec])
+            seed_path = root / spec.seed_file
+            seed_path.write_text(json.dumps({"workbooks": [{"name": "Q3 Sales", "worksheets": [
+                {"name": "Sheet1", "cells": {"A1": "Region"}},
+            ]}]}))
+            main._validate_scenario_tests(root, module, [spec])
+            seed_path.write_text(json.dumps({"cases": {
+                "first": {"workbooks": [{"name": "Q3 Sales"}]},
+                "second": {"workbooks": []},
+            }}))
+            main._validate_scenario_tests(root, module, [spec])
+            self.assertNotEqual(main._test_file_hashes(root, [spec])[spec.seed_file], "<missing>")
+            seed_path.unlink()
+            self.assertEqual(main._test_file_hashes(root, [spec])[spec.seed_file], "<missing>")
+
+    def test_invalid_or_unmapped_seed_is_rejected(self):
+        module = leaf("REQ-1-1-1")
+        spec = main._scenario_test_specs(module)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            test_path = root / spec.test_file
+            test_path.parent.mkdir(parents=True)
+            test_path.write_text("const {test}=require('@playwright/test'); test('first',()=>{});\n")
+            seed_path = root / spec.seed_file
+            seed_path.write_text("not JSON")
+            with self.assertRaisesRegex(RuntimeError, "Invalid scenario seed JSON"):
+                main._validate_scenario_tests(root, module, [spec])
+            seed_path.write_text(json.dumps({"workbooks": [{"name": ""}]}))
+            with self.assertRaisesRegex(RuntimeError, "needs a name"):
+                main._validate_scenario_tests(root, module, [spec])
+            seed_path.write_text(json.dumps({"workbooks": []}))
+            extra = seed_path.with_name("unmapped.seed.json")
+            extra.write_text(json.dumps({"workbooks": []}))
+            with self.assertRaisesRegex(RuntimeError, "Unmapped scenario seed"):
+                main._validate_scenario_tests(root, module, [spec])
+
+    def test_seed_file_is_protected_and_test_phase_scope_is_exact(self):
+        module = leaf("REQ-1-1-1")
+        spec = main._scenario_test_specs(module)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            seed_path = root / spec.seed_file
+            seed_path.parent.mkdir(parents=True)
+            seed_path.write_text(json.dumps({"workbooks": []}))
+            protected = main._protected_test_infrastructure_hashes(root)
+            self.assertIn(spec.seed_file, protected)
+            seed_path.write_text(json.dumps({"workbooks": [{"name": "changed"}]}))
+            with self.assertRaisesRegex(RuntimeError, "Protected Playwright/DB test infrastructure changed"):
+                main._assert_protected_test_infrastructure(root, protected)
+            with patch.object(main, "_changed_files", return_value=[spec.test_file, spec.seed_file]):
+                main._assert_test_phase_scope(root, module, [spec], "head")
+            with patch.object(main, "_changed_files", return_value=["backend/test-e2e/requirements/req_1_1_1/extra.txt"]):
+                with self.assertRaisesRegex(RuntimeError, "outside"):
+                    main._assert_test_phase_scope(root, module, [spec], "head")
+
+    def test_wrapper_sends_file_and_case_title_to_seed_selector(self):
+        spec = main._scenario_test_specs(leaf("REQ-1-1-1"))[0]
+        hook = main._playwright_reset_hook(spec).decode()
+        self.assertIn(json.dumps(spec.test_file), hook)
+        self.assertIn("title: testInfo.title", hook)
+        self.assertIn("ARC_E2E_RESET_URL", hook)
+
+    def test_batch_maps_each_file_to_default_or_custom_seed(self):
+        first, second = main._scenario_test_specs(main.RequirementModule(
+            1, 1, "REQ", "REQ", {"id": "REQ", "scenarios": [
+                {"name": "default"}, {"name": "custom"},
+            ]},
+        ))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "frontend").mkdir()
+            for spec in (first, second):
+                path = root / spec.test_file
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("const {test}=require('@playwright/test'); test('case',()=>{});\n")
+            (root / second.seed_file).write_text(json.dumps({"workbooks": [{"name": "Custom"}]}))
+            server_env = {}
+            wrappers = []
+            calls = 0
+
+            def captured(command, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return subprocess.CompletedProcess(command, 0, "", ""), None
+                listing = {"suites": [{"file": spec.test_file, "specs": [{
+                    "file": spec.test_file, "line": 1, "title": "case",
+                }]} for spec in (first, second)]}
+                return subprocess.CompletedProcess(command, 0, json.dumps(listing), ""), None
+
+            def run_cases(command, **kwargs):
+                nonlocal wrappers
+                wrappers = [root / "backend" / path for path in command[-2:]]
+                self.assertTrue(all("title: testInfo.title" in path.read_text() for path in wrappers))
+                report = {"suites": [{"file": path.relative_to(root / "backend" / "test-e2e").as_posix(),
+                    "specs": [{"title": "case", "tests": [{"expectedStatus": "passed",
+                    "results": [{"status": "passed"}]}]}]} for path in wrappers],
+                    "stats": {"skipped": 0, "unexpected": 0, "flaky": 0}}
+                return subprocess.CompletedProcess(command, 0, json.dumps(report), ""), None
+
+            class Server:
+                stopped = False
+
+                def poll(self):
+                    return 0 if self.stopped else None
+
+                def terminate(self):
+                    self.stopped = True
+
+                def wait(self, timeout=None):
+                    return 0
+
+            def start_server(*args, **kwargs):
+                server_env.update(kwargs["env"])
+                return Server()
+
+            class Response(io.BytesIO):
+                status = 200
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    self.close()
+
+            with patch.object(main, "_run_captured", side_effect=captured), \
+                 patch.object(main, "_run_playwright_with_case_progress", side_effect=run_cases), \
+                 patch.object(main.subprocess, "Popen", side_effect=start_server), \
+                 patch.object(main.urllib.request, "urlopen", side_effect=lambda *args, **kwargs: Response(b'{"arcbench_e2e":true}')):
+                passed, report = main._run_scenario_tests(root, [first, second])
+            self.assertTrue(passed, report)
+            self.assertEqual(json.loads(server_env["ARC_E2E_SEED_MAP"]), {
+                first.test_file: None,
+                second.test_file: Path(second.seed_file).relative_to("backend").as_posix(),
+            })
+            self.assertTrue(all(not path.exists() for path in wrappers))
 
     def test_final_implementation_prompt_names_reviewed_prior_tests(self):
         previous = leaf("PREVIOUS")
@@ -734,6 +917,28 @@ class KernelIsolationTests(unittest.TestCase):
             agent.sync_changes()
             self.assertEqual((agent.output_dir / test_path).read_text(), "test('scenario',()=>{});\n")
             self.assertIsNone(agent.pending_snapshot)
+
+    def test_test_agent_may_promote_only_its_matching_optional_seed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            agent, test_path = self.staged_agent(directory)
+            seed_path = test_path.replace('.spec.js', '.seed.json')
+            agent.test_files.add(seed_path)
+            target = agent.workspace / seed_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps({"workbooks": [{"name": "Q3 Sales"}]}))
+            current = agent._snapshot()
+            self.assertEqual(agent._changed_files(current), {seed_path})
+            agent.pending_snapshot = current
+            agent.sync_changes()
+            self.assertEqual((agent.output_dir / seed_path).read_text(), target.read_text())
+            outsider = agent.workspace / target.parent.relative_to(agent.workspace) / 'other.seed.json'
+            outsider.write_text('{}')
+            with self.assertRaisesRegex(RuntimeError, 'outside its leaf scope'):
+                agent._changed_files(agent._snapshot())
+            outsider.unlink()
+            (agent.output_dir / seed_path).unlink()
+            agent.refresh()
+            self.assertFalse(target.exists())
 
     def test_test_agent_repair_keeps_original_promotion_baseline(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1069,6 +1274,8 @@ class WorkflowTests(unittest.TestCase):
                         self_outer.implement_prompts.append(prompt)
                     if self.role == "test":
                         for path in self.test_files:
+                            if not path.endswith('.spec.js'):
+                                continue
                             target = self.output / path
                             target.parent.mkdir(parents=True, exist_ok=True)
                             target.write_text("const {test}=require('@playwright/test'); test('scenario',()=>{});\n")
@@ -1247,7 +1454,7 @@ class PipelinedWorkflowTests(unittest.TestCase):
                 workspace.mkdir()
                 if role == "test":
                     node = next(module.node_id for module in modules
-                                if {spec.test_file for spec in main._scenario_test_specs(module)} == test_files)
+                                if main._scenario_artifact_paths(main._scenario_test_specs(module)) == test_files)
                     events.append(("test_workspace", node,
                                    kwargs.get("initial_template"), kwargs.get("include_product_code")))
                 return workspace
@@ -1281,6 +1488,8 @@ class PipelinedWorkflowTests(unittest.TestCase):
                             if test_error:
                                 raise RuntimeError("upcoming test failure")
                         for path in self.test_files:
+                            if not path.endswith('.spec.js'):
+                                continue
                             target = self.workspace / path
                             target.parent.mkdir(parents=True, exist_ok=True)
                             target.write_text("const {test}=require('@playwright/test'); test('scenario',()=>{});\n")
@@ -1311,6 +1520,8 @@ class PipelinedWorkflowTests(unittest.TestCase):
                 def sync_changes(self):
                     events.append(("promote", self.node, head[0]))
                     for path in self.test_files:
+                        if not (self.workspace / path).is_file():
+                            continue
                         target = self.output / path
                         target.parent.mkdir(parents=True, exist_ok=True)
                         target.write_bytes((self.workspace / path).read_bytes())

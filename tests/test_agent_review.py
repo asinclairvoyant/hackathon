@@ -59,7 +59,8 @@ class ReviewToolTests(unittest.TestCase):
 
     def test_reviewer_can_list_and_read_only_authorized_nodes(self):
         nodes = {
-            "OLD": {"name": "Old leaf", "yaml": "id: OLD\nscenarios: [old]", "test_files": ["old.spec.js"]},
+            "OLD": {"name": "Old leaf", "yaml": "id: OLD\nscenarios: [old]", "test_files": ["old.spec.js"],
+                    "seed_files": ["old.seed.json"]},
             "CURRENT": {"name": "Current leaf", "yaml": "id: CURRENT", "test_files": ["current.spec.js"]},
         }
         control = TestReviewControl("test-review", nodes)
@@ -73,9 +74,11 @@ class ReviewToolTests(unittest.TestCase):
         listing = read({})
         self.assertTrue(listing["success"])
         self.assertNotIn("scenarios", str(listing))
+        self.assertIn("old.seed.json", str(listing))
         old = read({"node_id": "OLD"})
         self.assertTrue(old["success"])
         self.assertIn("scenarios", str(old))
+        self.assertIn("old.seed.json", str(old))
         self.assertFalse(read({"node_id": "FUTURE"})["success"])
         self.assertFalse(read({"node_id": "OLD"}, thread_id="wrong")["success"])
         self.assertFalse(read({"node_id": "OLD", "extra": True})["success"])

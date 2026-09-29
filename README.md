@@ -72,17 +72,27 @@ generated, or skipped tests, prevents the test agent from changing product files
 the tests before implementation begins. Leaves without scenarios are rejected because their test
 gate would be undefined. The two supported ARC-Bench requirement trees omit scenario IDs by design,
 so the runner silently assigns stable IDs such as `REQ-1-1-1-SCN-1`.
+For the sheet task, the test agent first checks whether the original shared evaluation seed
+(Q3 Sales / Sheet1 / A1=Region) satisfies each scenario. It should not create a seed file when
+that shared state suffices, even if the starter's seed code has not yet been implemented. Only a
+scenario needing additional or conflicting initial data may add a matching `.seed.json` beside
+its `.spec.js`. The JSON describes workbooks, worksheets, cells, and other required sheet state,
+without SQL or implementation IDs. One file can also map exact Playwright case titles to distinct
+fixtures. The implementation agent supplies the schema-specific `seedScenario(fixture, db)`
+adapter in `backend/src/database/seed_db.js`; generated tests and seeds remain protected.
 If the test agent's first turn fails scope, structure, or Playwright discovery validation, the
 runner sends a concise error back to the same session for exactly one repair turn. Plain errors
 are passed directly; errors containing stacks include only the two most recent stacks. The
 workspace stays private until the repaired tests pass every validation. A second failure ends
 the test phase and is logged.
 
-The implementation runs in a separate persistent session. All scenario files and Playwright/DB
+The implementation runs in a separate persistent session. All scenario and optional seed files and Playwright/DB
 test infrastructure are hash-protected. The runner calls the Playwright CLI directly, builds the
 frontend fresh, then runs each gate in one Playwright process with one worker. Temporary copies of
-the scenario files add a `beforeEach` hook that resets/seeds the database inside the running app
-process; the original scenario files are unchanged and the copies are removed after the gate. The
+the scenario files add a `beforeEach` hook that resets the database inside the running app
+process and selects either the shared default or that file's custom seed (optionally by case title).
+This same selection is used in current-leaf, local-regression, and global-regression gates. The
+original scenario files are unchanged and the copies are removed after the gate. The
 runner parses JSON reports to reject missing, failed, flaky, or skipped cases. Dependencies and
 browser installation are managed by the trusted runner.
 
@@ -99,7 +109,8 @@ Each implementation attempt must pass:
 
 Implementation developer, initial-task and repair prompts explicitly forbid changes to
 `backend/playwright.config.js`, `backend/src/database/prepare_e2e.js`,
-`backend/src/database/test_harness.js`, and every `backend/test-e2e/**/*.spec.js` file.
+`backend/src/database/test_harness.js`, and every `backend/test-e2e/**/*.spec.js` and
+`backend/test-e2e/**/*.seed.json` file.
 
 On any implementation turn, the implementation agent can call the native Codex dynamic tool
 `request_test_review(reason, evidence)` to report a concrete contradiction between a test and its

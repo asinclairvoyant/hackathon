@@ -430,7 +430,11 @@ class IsolatedAgent:
         # Reviewer changes must become visible to the existing implementation session.
         if self.pending_snapshot is not None:
             raise RuntimeError("Cannot refresh an agent with unpromoted changes")
-        for relative in sorted(git_files(self.output_dir)):
+        output_files = git_files(self.output_dir)
+        for relative in sorted(git_files(self.workspace) - output_files):
+            if relative.startswith("backend/test-e2e/") and relative.endswith((".spec.js", ".seed.json")):
+                (self.workspace / relative).unlink(missing_ok=True)
+        for relative in sorted(output_files):
             source = self.output_dir / relative
             if source.is_file() and not _raw_requirement(source, self.requirements_dir):
                 _copy_file(source, self.workspace / relative)

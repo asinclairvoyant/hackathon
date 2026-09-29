@@ -38,7 +38,7 @@ REQUIREMENT_TOOL = {
     "name": REQUIREMENT_TOOL_NAME,
     "description": (
         "Read one authorized requirement node for test review. Omit node_id to list available "
-        "current and previously completed nodes with their test paths; provide node_id to "
+        "current and previously completed nodes with their test and optional seed paths; provide node_id to "
         "receive that node's authoritative YAML. Future nodes are unavailable."
     ),
     "inputSchema": {
@@ -82,7 +82,8 @@ class TestReviewControl:
                 return self.response(False, error="Expected optional node_id only")
             if "node_id" not in arguments:
                 return self.response(True, available_nodes=[
-                    {"id": node_id, "name": node["name"], "test_files": node["test_files"]}
+                    {"id": node_id, "name": node["name"], "test_files": node["test_files"],
+                     "seed_files": node.get("seed_files", [])}
                     for node_id, node in self.requirement_nodes.items()
                 ])
             node_id = arguments["node_id"]
@@ -91,7 +92,8 @@ class TestReviewControl:
             node = self.requirement_nodes[node_id]
             print(f"[codex][test-review] read_requirement_node={node_id}", file=sys.stderr, flush=True)
             return self.response(True, node_id=node_id, yaml=node["yaml"],
-                                 test_files=node["test_files"], scenario_tests=node.get("scenario_tests", []))
+                                 test_files=node["test_files"], seed_files=node.get("seed_files", []),
+                                 scenario_tests=node.get("scenario_tests", []))
         if params.get("tool") != REVIEW_TOOL_NAME or params.get("threadId") != self.thread_id:
             return self.response(False, error="Unknown tool or wrong thread")
         if self.request is not None:
