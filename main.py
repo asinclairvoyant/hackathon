@@ -83,6 +83,14 @@ class PlaywrightCase:
     title: str
 
 
+@dataclass(frozen=True)
+class FailedPlaywrightCaseError:
+    source_file: str
+    title: str
+    status: str
+    stack: str | None
+
+
 _FAILURE_CONTEXT: dict[str, str | None] = {
     "node_id": None,
     "phase": None,
@@ -1337,6 +1345,55 @@ def _playwright_failed_case_detail(
     return "\n".join(lines)
 
 
+def _group_failed_case_errors(
+    cases: list[tuple[str, FailedPlaywrightCaseError]],
+) -> list[str]:
+    """Keep one full stack per identical first line and name every affected case."""
+    groups: dict[tuple[str, str | int], list[tuple[str, FailedPlaywrightCaseError]]] = {}
+    for index, (gate, case) in enumerate(cases):
+        # A missing stack has no first line to compare, so retain it separately.
+        key = ("stack", case.stack.split("\n", 1)[0]) if case.stack is not None else ("missing", index)
+        group = groups.setdefault(key, [])
+        if any(
+            prior_gate == gate
+            and prior_case.source_file == case.source_file
+            and prior_case.title == case.title
+            and prior_case.status == case.status
+            for prior_gate, prior_case in group
+        ):
+            continue
+        group.append((gate, case))
+
+    details: list[str] = []
+    for group in groups.values():
+        if len(group) == 1:
+            gate, case = group[0]
+            details.append("\n".join([
+                f"GATE: {gate}",
+                "=== FAILED PLAYWRIGHT CASE ===",
+                f"FILE: {case.source_file}",
+                f"TEST: {case.title}",
+                f"STATUS: {case.status or 'missing'}",
+                f"ERROR STACK 1:\n{case.stack}" if case.stack is not None
+                else "ERROR STACK: Playwright returned no stack for this case.",
+            ]))
+            continue
+
+        lines = [
+            "=== FAILED PLAYWRIGHT CASES WITH THE SAME ERROR FIRST LINE ===",
+            f"COUNT: {len(group)}",
+            "CASES:",
+        ]
+        for gate, case in group:
+            lines.append(
+                f"- GATE: {gate}; FILE: {case.source_file}; "
+                f"TEST: {case.title}; STATUS: {case.status or 'missing'}"
+            )
+        lines.append(f"ERROR STACK 1:\n{group[0][1].stack}")
+        details.append("\n".join(lines))
+    return details
+
+
 def _playwright_cases(payload: dict[str, Any]) -> list[PlaywrightCase]:
     cases: list[PlaywrightCase] = []
 
@@ -1474,6 +1531,7 @@ def _run_scenario_tests(
     output_dir: Path,
     test_specs: list[ScenarioTestSpec],
     review_details: list[str] | None = None,
+    case_errors: list[FailedPlaywrightCaseError] | None = None,
 ) -> tuple[bool, str]:
     timeout_seconds = max(1, int(os.environ.get("ARCBENCH_SCENARIO_TEST_TIMEOUT", "120")))
     backend_dir = output_dir / "backend"
@@ -1635,6 +1693,7 @@ def _run_scenario_tests(
             observed_counts = {spec.test_file: 0 for spec in test_specs}
             records_passed = bool(records) and not (payload or {}).get("errors")
             failed_case_details: list[str] = []
+            has_case_error_details = False
             for source_file, title, test_record in records:
                 source_file = source_file.replace("\\", "/")
                 matches = [
@@ -1654,10 +1713,18 @@ def _run_scenario_tests(
                 if expected_status != "passed" or final_status != "passed":
                     records_passed = False
                 if expected_status != "passed" or final_status != "passed" or had_failed_result:
-                    failed_case_details.append(_playwright_failed_case_detail(
-                        matches[0] if len(matches) == 1 else source_file,
-                        title, final_status, test_record,
-                    ))
+                    original_file = matches[0] if len(matches) == 1 else source_file
+                    if case_errors is None:
+                        failed_case_details.append(_playwright_failed_case_detail(
+                            original_file, title, final_status, test_record,
+                        ))
+                    else:
+                        stacks = _playwright_error_stacks(test_record)
+                        case_errors.extend(
+                            FailedPlaywrightCaseError(original_file, title, final_status, stack)
+                            for stack in (stacks or [None])
+                        )
+                        has_case_error_details = True
                 report_parts.append(
                     f"case {source_file} {title!r}: {final_status or 'missing'}"
                 )
@@ -1689,7 +1756,7 @@ def _run_scenario_tests(
                             "Playwright run-level errors:\n"
                             + json.dumps(payload["errors"], ensure_ascii=False, indent=2)
                         )
-                    if not failed_case_details and not (payload and payload.get("errors")):
+                    if not failed_case_details and not has_case_error_details and not (payload and payload.get("errors")):
                         server_log.seek(0)
                         review_details.append(
                             f"Playwright failed without a reported failed case.\n"
@@ -1890,6 +1957,7 @@ def _run_requirement_gates(
         f"local={[item.node_id for item in local]}, global_due={global_due}, "
         f"global_covered_by_earlier_gates={global_covered}"]
     all_passed = True
+    all_case_errors: list[tuple[str, FailedPlaywrightCaseError]] = []
     for name, specs in gates:
         covered = f" covered_by_earlier={global_covered}" if name == "global-regression" and global_due else ""
         print(f"[codex][gate] node={module.node_id} gate={name} files={len(specs)} "
@@ -1908,12 +1976,16 @@ def _run_requirement_gates(
             passed, report = _run_scenario_tests(output_dir, specs)
         else:
             gate_details: list[str] = []
-            passed, report = _run_scenario_tests(output_dir, specs, gate_details)
+            gate_case_errors: list[FailedPlaywrightCaseError] = []
+            passed, report = _run_scenario_tests(output_dir, specs, gate_details, gate_case_errors)
             if not passed:
                 review_details.extend(f"GATE: {name}\n{detail}" for detail in gate_details)
+                all_case_errors.extend((name, case) for case in gate_case_errors)
         reports.append(f"{name}: passed={passed}\n{report}")
         all_passed = all_passed and passed
     reports.append(f"All required gates passed={all_passed}")
+    if review_details is not None:
+        review_details.extend(_group_failed_case_errors(all_case_errors))
     return all_passed, _bounded_test_report(reports)
 
 

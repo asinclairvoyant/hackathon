@@ -314,7 +314,7 @@ class RegressionGateTests(unittest.TestCase):
         current = leaf("CURRENT", index=10, total=12)
         details = []
 
-        def run_tests(output, specs, review_details=None):
+        def run_tests(output, specs, review_details=None, case_errors=None):
             self.assertIsNotNone(review_details)
             for spec in specs:
                 review_details.append(f"FILE: {spec.test_file}\nERROR STACK 1:\nfailed")
@@ -331,6 +331,53 @@ class RegressionGateTests(unittest.TestCase):
         self.assertTrue(details[0].startswith("GATE: current-leaf\nFILE:"))
         self.assertTrue(details[1].startswith("GATE: local-regression\nFILE:"))
         self.assertTrue(details[2].startswith("GATE: global-regression\nFILE:"))
+
+    def test_same_error_first_line_groups_cases_across_gates_without_losing_distinct_errors(self):
+        local = leaf("LOCAL")
+        global_only = leaf("GLOBAL")
+        current = leaf("CURRENT", index=10, total=12)
+        details = []
+
+        def run_tests(output, specs, review_details=None, case_errors=None):
+            self.assertIsNotNone(case_errors)
+            for spec in specs:
+                case_errors.append(main.FailedPlaywrightCaseError(
+                    spec.test_file, f"test for {spec.scenario_id}", "failed",
+                    f"same first line\nstack from {spec.test_file}",
+                ))
+            return False, "bounded implementation report"
+
+        with patch.object(main, "_working_product_changes", return_value={"changed.js"}), \
+             patch.object(main, "_run_scenario_tests", side_effect=run_tests):
+            passed, _ = main._run_requirement_gates(
+                Path("/unused"), current, [local, global_only], main._scenario_test_specs(current),
+                "head", {"LOCAL": {"changed.js"}, "GLOBAL": {"other.js"}}, None, details,
+            )
+        self.assertFalse(passed)
+        self.assertEqual(len(details), 1)
+        self.assertIn("COUNT: 3", details[0])
+        for gate in ("current-leaf", "local-regression", "global-regression"):
+            self.assertIn(f"GATE: {gate}", details[0])
+        for node in ("CURRENT", "LOCAL", "GLOBAL"):
+            self.assertIn(f"requirements/{node.lower()}/", details[0].lower())
+        self.assertEqual(details[0].count("ERROR STACK 1:"), 1)
+
+        grouped = main._group_failed_case_errors([
+            ("current-leaf", main.FailedPlaywrightCaseError("one.spec.js", "first", "failed", "same first line\nframe one")),
+            ("local-regression", main.FailedPlaywrightCaseError("two.spec.js", "second", "failed", "same first line\nframe two")),
+            ("local-regression", main.FailedPlaywrightCaseError("two.spec.js", "second", "failed", "same first line\nanother frame")),
+            ("local-regression", main.FailedPlaywrightCaseError("three.spec.js", "third", "failed", "different first line\nframe three")),
+            ("global-regression", main.FailedPlaywrightCaseError("four.spec.js", "fourth", "failed", None)),
+        ])
+        self.assertEqual(len(grouped), 3)
+        self.assertIn("one.spec.js", grouped[0])
+        self.assertIn("two.spec.js", grouped[0])
+        self.assertIn("COUNT: 2", grouped[0])
+        self.assertIn("frame one", grouped[0])
+        self.assertNotIn("frame two", grouped[0])
+        self.assertIn("different first line\nframe three", grouped[1])
+        self.assertIn("four.spec.js", grouped[2])
+        self.assertIn("Playwright returned no stack", grouped[2])
 
     def test_local_failure_blocks_commit_gate(self):
         a, current = leaf("A"), leaf("CURRENT", ["A"], 2, 5)
@@ -512,6 +559,18 @@ class PlaywrightFailureDetailTests(unittest.TestCase):
             self.assertIn("first stack", review_details[0])
             self.assertIn("second stack", review_details[0])
             self.assertNotIn("third stack", review_details[0])
+            calls.clear()
+            case_errors = []
+            grouped_review_details = []
+            with patch.object(main, "_run_captured", side_effect=captured), \
+                 patch.object(main, "_run_playwright_with_case_progress", side_effect=captured), \
+                 patch.object(main.subprocess, "Popen", return_value=Server()), \
+                 patch.object(main.urllib.request, "urlopen", side_effect=lambda *args, **kwargs: Response(b'{"arcbench_e2e":true}')):
+                passed, _ = main._run_scenario_tests(output, [spec], grouped_review_details, case_errors)
+            self.assertFalse(passed)
+            self.assertEqual(grouped_review_details, [])
+            self.assertEqual([case.stack for case in case_errors], ["first stack", "second stack"])
+            self.assertEqual({case.source_file for case in case_errors}, {spec.test_file})
             self.assertFalse(list(source.parent.glob("arcbench_batch_*.spec.js")))
 
 
