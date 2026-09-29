@@ -162,8 +162,14 @@ class RequirementContextTests(unittest.TestCase):
         self.assertIn("request review on any implementation turn", prompts[-1])
         self.assertIn("review findings", prompts[-1])
         test_prompt = main._test_prompt(current, Path("/requirements"), [], Path("/skills"), "handoff", specs)
+        test_instructions = main._test_developer_instructions(Path("/skills"))
         self.assertIn(".runtime/template", test_prompt)
         self.assertIn("page.goto('/')", test_prompt)
+        self.assertIn("no files or changes outside these listed test files", test_prompt)
+        self.assertIn("Delete all temporary files you created", test_prompt)
+        self.assertIn("leave no new or modified files outside the prescribed scenario", test_instructions)
+        self.assertIn("Delete every temporary file you created", test_instructions)
+        self.assertIn("unless the runner explicitly sends its single", test_instructions)
         boundary_prompt = main._test_prompt(
             current, Path("/requirements"), [], Path("/skills"), "handoff", specs,
             implementation_snapshot=True,
@@ -729,6 +735,57 @@ class KernelIsolationTests(unittest.TestCase):
             self.assertEqual((agent.output_dir / test_path).read_text(), "test('scenario',()=>{});\n")
             self.assertIsNone(agent.pending_snapshot)
 
+    def test_test_agent_repair_keeps_original_promotion_baseline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            agent, test_path = self.staged_agent(directory)
+            agent.run("generate", sync=False)
+            # A discovery command may create an artifact after the staged snapshot.
+            (agent.workspace / "discovery_tmp.png").write_bytes(b"temporary")
+            agent.retry_unpromoted_test_turn()
+            self.assertIsNone(agent.pending_snapshot)
+            self.assertFalse((agent.output_dir / test_path).exists())
+
+            def repair(payload):
+                (agent.workspace / "discovery_tmp.png").unlink()
+                (agent.workspace / test_path).write_text("test('repaired scenario',()=>{});\n")
+                subprocess.run(["git", "add", "--", test_path], cwd=agent.workspace, check=True)
+                subprocess.run(["git", "commit", "--amend", "-qm", "tests CURRENT repaired"],
+                               cwd=agent.workspace, check=True)
+                return SimpleNamespace(error=None)
+
+            agent._request = repair
+            agent.run("repair", sync=False)
+            agent.sync_changes()
+            self.assertEqual((agent.output_dir / test_path).read_text(),
+                             "test('repaired scenario',()=>{});\n")
+            self.assertFalse((agent.output_dir / "discovery_tmp.png").exists())
+
+    def test_scope_error_can_be_repaired_before_any_promotion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            agent, test_path = self.staged_agent(directory)
+            first_turn = agent._request
+
+            def generate(payload):
+                result = first_turn(payload)
+                (agent.workspace / "signin_tmp.png").write_bytes(b"temporary screenshot")
+                return result
+
+            agent._request = generate
+            with self.assertRaisesRegex(RuntimeError, "signin_tmp.png"):
+                agent.run("generate", sync=False)
+            agent.retry_unpromoted_test_turn()
+            self.assertFalse((agent.output_dir / test_path).exists())
+
+            def repair(payload):
+                (agent.workspace / "signin_tmp.png").unlink()
+                return SimpleNamespace(error=None)
+
+            agent._request = repair
+            agent.run("repair", sync=False)
+            agent.sync_changes()
+            self.assertTrue((agent.output_dir / test_path).is_file())
+            self.assertFalse((agent.output_dir / "signin_tmp.png").exists())
+
     def test_prefetch_detects_tampering_before_import(self):
         with tempfile.TemporaryDirectory() as directory:
             agent, test_path = self.staged_agent(directory)
@@ -820,6 +877,153 @@ class KernelIsolationTests(unittest.TestCase):
                 result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
                 os.close(parent_descriptor)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class TestAgentRepairTests(unittest.TestCase):
+    def test_feedback_passes_plain_errors_and_keeps_only_two_latest_stacks(self):
+        plain = "test agent modified files outside its leaf scope: ['signin_tmp.png']"
+        self.assertEqual(main._test_agent_error_feedback(RuntimeError(plain)), plain)
+        discovery = (
+            "Playwright discovery failed (exit=1, missing=[]):\n"
+            "TypeError: first problem\n    at first.js:1\n\n"
+            "SyntaxError: second problem\n    at second.js:2\n\n"
+            "Error: third problem\n    at third.js:3\n"
+        )
+        feedback = main._test_agent_error_feedback(RuntimeError(discovery))
+        self.assertIn("Playwright discovery failed (exit=1, missing=[])", feedback)
+        self.assertNotIn("first problem", feedback)
+        self.assertIn("second problem\n    at second.js:2", feedback)
+        self.assertIn("third problem\n    at third.js:3", feedback)
+        self.assertEqual(feedback.count("    at "), 2)
+        python_feedback = main._test_agent_error_feedback(RuntimeError(
+            'test worker failed:\nTraceback (most recent call last):\n'
+            '  File "worker.py", line 4, in run\n    fail()\nValueError: bad input'
+        ))
+        self.assertIn('File "worker.py", line 4', python_feedback)
+        self.assertIn("ValueError: bad input", python_feedback)
+
+    def test_test_agent_gets_one_repair_in_same_session_then_validates_again(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            module = leaf("CURRENT")
+            specs = main._scenario_test_specs(module)
+            test_path = root / specs[0].test_file
+
+            class Agent:
+                workspace = root
+
+                def __init__(self):
+                    self.prompts = []
+                    self.retries = 0
+                    self.closes = 0
+
+                def run(self, prompt, *, sync):
+                    self.prompts.append(prompt)
+                    test_path.parent.mkdir(parents=True, exist_ok=True)
+                    source = "const {test}=require('@playwright/test');\n"
+                    if len(self.prompts) == 2:
+                        source += "test('scenario',()=>{});\n"
+                    test_path.write_text(source)
+                    return SimpleNamespace(error=None)
+
+                def retry_unpromoted_test_turn(self):
+                    self.retries += 1
+
+                def close(self):
+                    self.closes += 1
+
+            agent = Agent()
+            pipeline = main.LeafTestPipeline(root, root, root, None, root)
+            try:
+                with patch.object(main, "_validate_playwright_discovery"):
+                    pipeline._generate(module, specs, agent, "initial test prompt")
+            finally:
+                pipeline.close()
+            self.assertEqual(len(agent.prompts), 2)
+            self.assertEqual(agent.retries, 1)
+            self.assertEqual(agent.closes, 1)
+            self.assertIn("must map to at least one test case", agent.prompts[1])
+            self.assertIn("only repair turn", agent.prompts[1])
+
+    def test_discovery_retry_prompt_contains_only_latest_two_stacks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            module = leaf("CURRENT")
+            specs = main._scenario_test_specs(module)
+            test_path = root / specs[0].test_file
+            error = RuntimeError(
+                "Playwright discovery failed (exit=1, missing=[]):\n"
+                "Error: old failure\n    at old.js:1\n\n"
+                "Error: newer failure\n    at newer.js:2\n\n"
+                "Error: newest failure\n    at newest.js:3"
+            )
+
+            class Agent:
+                workspace = root
+
+                def __init__(self):
+                    self.prompts = []
+                    self.retries = 0
+
+                def run(self, prompt, *, sync):
+                    self.prompts.append(prompt)
+                    test_path.parent.mkdir(parents=True, exist_ok=True)
+                    test_path.write_text("const {test}=require('@playwright/test'); test('x',()=>{});")
+                    return SimpleNamespace(error=None)
+
+                def retry_unpromoted_test_turn(self):
+                    self.retries += 1
+
+                def close(self):
+                    pass
+
+            agent = Agent()
+            pipeline = main.LeafTestPipeline(root, root, root, None, root)
+            try:
+                with patch.object(main, "_validate_playwright_discovery", side_effect=[error, None]) as discovery:
+                    pipeline._generate(module, specs, agent, "initial test prompt")
+            finally:
+                pipeline.close()
+            self.assertEqual(discovery.call_count, 2)
+            self.assertEqual(agent.retries, 1)
+            self.assertEqual(len(agent.prompts), 2)
+            self.assertNotIn("old failure", agent.prompts[1])
+            self.assertIn("newer failure", agent.prompts[1])
+            self.assertIn("newest failure", agent.prompts[1])
+
+    def test_second_validation_failure_exits_without_third_turn(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            module = leaf("CURRENT")
+            specs = main._scenario_test_specs(module)
+            test_path = root / specs[0].test_file
+
+            class Agent:
+                workspace = root
+                calls = 0
+
+                def run(self, prompt, *, sync):
+                    self.calls += 1
+                    test_path.parent.mkdir(parents=True, exist_ok=True)
+                    test_path.write_text("const {test}=require('@playwright/test');\n")
+                    return SimpleNamespace(error=None)
+
+                def retry_unpromoted_test_turn(self):
+                    pass
+
+                def close(self):
+                    pass
+
+            agent = Agent()
+            pipeline = main.LeafTestPipeline(root, root, root, None, root)
+            try:
+                with patch.object(main, "_log_failure") as failure_log:
+                    with self.assertRaisesRegex(RuntimeError, "must map to at least one test case"):
+                        pipeline._generate(module, specs, agent, "initial test prompt")
+                self.assertEqual(failure_log.call_args.kwargs["phase"], "test")
+            finally:
+                pipeline.close()
+            self.assertEqual(agent.calls, 2)
 
 
 class WorkflowTests(unittest.TestCase):
@@ -1111,6 +1315,9 @@ class PipelinedWorkflowTests(unittest.TestCase):
                         target.parent.mkdir(parents=True, exist_ok=True)
                         target.write_bytes((self.workspace / path).read_bytes())
 
+                def retry_unpromoted_test_turn(self):
+                    events.append(("test-retry", self.node))
+
                 def close(self):
                     pass
 
@@ -1224,6 +1431,8 @@ class PipelinedWorkflowTests(unittest.TestCase):
     def test_failed_prefetch_is_logged_for_correct_node_and_blocks_next_implementation(self):
         events, error, logs = self.exercise(test_error=True)
         self.assertIn("upcoming test failure", str(error))
+        self.assertEqual(events.count(("run", "test", "B", True)), 2)
+        self.assertEqual(events.count(("test-retry", "B")), 1)
         self.assertIn(("checkpoint", "implement A"), events)
         self.assertNotIn(("run", "implement", "B", False), events)
         self.assertTrue(any(call.kwargs.get("node_id") == "B" and call.kwargs.get("phase") == "test" for call in logs))

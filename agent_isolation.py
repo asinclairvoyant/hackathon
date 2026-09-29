@@ -386,6 +386,15 @@ class IsolatedAgent:
                 raise RuntimeError(f"{self.role} agent modified files outside its leaf scope: {sorted(unexpected)}")
         return changed
 
+    def retry_unpromoted_test_turn(self) -> None:
+        """Allow one repair turn without promoting the earlier test-agent result."""
+        if self.role != "test":
+            raise RuntimeError("Only test agents may retry an unpromoted test turn")
+        # Discovery can itself create temporary files while importing test modules.
+        # Keep the original baseline so the final turn still checks/promotes every
+        # change, including any artifacts left by that discovery command.
+        self.pending_snapshot = None
+
     def sync_changes(self) -> None:
         """Promote a staged turn only when the runner reaches its topological slot."""
         if self.pending_snapshot is None:

@@ -405,12 +405,18 @@ def _test_developer_instructions(skills_dir: Path, *, implementation_snapshot: b
         Do not modify package manifests, dependencies, Playwright configuration, or the template.
         The runner manages dependencies and checks discovery against the real app.
         Register exactly one traceability test record per scenario and set its scenario_id.
+        When your turn ends, leave no new or modified files outside the prescribed scenario
+        `.spec.js` files and their traceability records. Delete every temporary file you created,
+        including screenshots, logs, debug scripts, and generated reports, before committing or
+        responding. Never commit temporary artifacts.
 
         After checking test discovery in the isolated test workspace, commit the tests and
         traceability records as one checkpoint.
         The one-line message must have the form `<requirement-id> (tests): <concise summary>`.
         The tests may fail before implementation; never weaken them to obtain a passing result.
-        Do not edit anything after the commit. Report its message and hash.
+        Do not edit anything after the commit unless the runner explicitly sends its single
+        validation-repair turn. In that turn you may correct the tests and amend the checkpoint.
+        Report the final checkpoint message and hash.
         """
     ).strip()
 
@@ -684,6 +690,9 @@ def _test_prompt(
         ```
 
         Create every listed test file and no other `*.spec.js` file in this leaf's test directory.
+        At the end of this turn, no files or changes outside these listed test files and their
+        traceability records may remain. Delete all temporary files you created, including any
+        screenshots or debug output, before the commit and final response.
         Each file must use CommonJS `require('@playwright/test')` and contain one or more direct
         `test(...)` cases covering only its matching scenario's GIVEN/WHEN/THEN behavior. Split a
         scenario into multiple test cases whenever useful. Use accessible roles and names from the
@@ -703,6 +712,32 @@ def _test_prompt(
         {discovery_command}
         ```
         Your first shell checks must be `git status --short` and `git log -5 --oneline`.
+        """
+    ).strip()
+
+
+def _test_agent_repair_prompt(
+    module: RequirementModule,
+    test_specs: list[ScenarioTestSpec],
+    stage: str,
+    feedback: str,
+) -> str:
+    allowed = ", ".join(spec.test_file for spec in test_specs)
+    return textwrap.dedent(
+        f"""
+        Your first test-agent turn for {module.node_id} failed runner validation at {stage}.
+        This is your only repair turn in the SAME session; the earlier requirement and scenario
+        mapping still apply. The concise validation feedback is:
+        ```text
+        {feedback}
+        ```
+
+        Correct only these prescribed test files and their scenario traceability records: {allowed}
+        Remove every temporary or out-of-scope file you created, including screenshots and debug
+        output. Inspect Git status and the existing checkpoint before editing. If you already
+        committed tests that need correction, amend that checkpoint; otherwise create one test
+        checkpoint after the fixes. Do not add an extra commit or change implementation code.
+        Verify Playwright discovery again. No further repair turn will be available.
         """
     ).strip()
 
@@ -1256,6 +1291,32 @@ def _validate_playwright_discovery(
             f"Playwright discovery failed (exit={completed.returncode}, missing={missing_files}):\n"
             f"{output or '(no output)'}"
         )
+
+
+def _test_agent_error_feedback(error: BaseException) -> str:
+    """Pass plain validation errors verbatim, or only the two latest error stacks."""
+    message = str(error).strip() or type(error).__name__
+    lines = message.splitlines()
+    stack_header = re.compile(
+        r"^(?:Traceback \(most recent call last\):|"
+        r"(?:[A-Za-z_$][\w.$]*(?:Error|Exception)|Error)(?: \[[^]]+\])?:\s*.+)$"
+    )
+    starts = [index for index, line in enumerate(lines) if stack_header.match(line.strip())]
+    stacks: list[str] = []
+    for position, start in enumerate(starts):
+        end = starts[position + 1] if position + 1 < len(starts) else len(lines)
+        segment = lines[start:end]
+        frames = [index for index, line in enumerate(segment)
+                  if re.match(r"^\s+(?:at\s+|File\s+\")", line)]
+        if frames:
+            stack_lines = segment[:frames[-1] + 1]
+            if lines[start].strip().startswith("Traceback ") and end < len(lines):
+                stack_lines.append(lines[end])  # Python traceback's final exception line.
+            stacks.append("\n".join(stack_lines).strip())
+    if not stacks:
+        return message
+    context = lines[0] if starts[0] != 0 else f"{type(error).__name__}: test-agent validation failed"
+    return context + "\n\nLatest two error stacks:\n" + "\n\n".join(stacks[-2:])
 
 
 def _parse_playwright_json(output: str) -> dict[str, Any] | None:
@@ -2152,19 +2213,34 @@ class LeafTestPipeline:
     def _generate(self, module: RequirementModule, specs: list[ScenarioTestSpec], agent: IsolatedAgent, prompt: str) -> None:
         stage = "test_agent_run"
         try:
-            if self.cancelled.is_set():
+            for turn in (1, 2):
+                if self.cancelled.is_set():
+                    return
+                stage = "test_agent_run" if turn == 1 else "test_agent_repair_run"
+                try:
+                    result = agent.run(prompt, sync=False)
+                    if getattr(result, "error", None) is not None:
+                        raise RuntimeError(f"Test agent failed on {module.node_id}: {result.error}")
+                    if self.cancelled.is_set():
+                        return
+                    stage = "prefetched_scenario_test_structure_validation"
+                    _validate_scenario_tests(agent.workspace, module, specs)
+                    stage = "prefetched_scenario_test_discovery"
+                    _validate_playwright_discovery(agent.workspace, specs)
+                except Exception as error:
+                    if turn == 2 or self.cancelled.is_set():
+                        raise
+                    worker_process = getattr(agent, "process", None)
+                    if worker_process is not None and worker_process.poll() is not None:
+                        raise  # A dead worker cannot continue the same session.
+                    feedback = _test_agent_error_feedback(error)
+                    print(f"[codex][test-repair] node={module.node_id} stage={stage} "
+                          f"first_error={type(error).__name__}: {error}", file=sys.stderr, flush=True)
+                    agent.retry_unpromoted_test_turn()
+                    prompt = _test_agent_repair_prompt(module, specs, stage, feedback)
+                    continue
+                print(f"[codex][pipeline] Tests ready for {module.node_id}; awaiting promotion", flush=True)
                 return
-            result = agent.run(prompt, sync=False)
-            if getattr(result, "error", None) is not None:
-                raise RuntimeError(f"Test agent failed on {module.node_id}: {result.error}")
-            agent.close()
-            if self.cancelled.is_set():
-                return
-            stage = "prefetched_scenario_test_structure_validation"
-            _validate_scenario_tests(agent.workspace, module, specs)
-            stage = "prefetched_scenario_test_discovery"
-            _validate_playwright_discovery(agent.workspace, specs)
-            print(f"[codex][pipeline] Tests ready for {module.node_id}; awaiting promotion", flush=True)
         except Exception as error:
             if not self.cancelled.is_set():
                 _log_failure(self.output_dir, self.skills_dir, error, stage=stage, node_id=module.node_id, phase="test")

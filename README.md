@@ -53,8 +53,8 @@ latest application state. The prefetched test agent's Git handoff is a preparati
 when preparation overlaps implementation within a group, it is told that prerequisites may still
 be unfinished. There is at most one
 upcoming test job, not speculative implementation or reordering of dependent leaves. A current
-implementation's retryable test failures leave prefetched tests staged throughout the existing
-three attempts, test review and final attempt. Only a terminal run failure cancels unfinished
+implementation's retryable test failures leave prefetched tests staged throughout its counted
+opportunities and any test reviews. Only a terminal run failure cancels unfinished
 prefetch work; a prefetch failure logs its own leaf/phase and prevents
 that leaf's implementation. Pipeline preparation/readiness/wait/promotion/cancellation are logged
 as `[codex][pipeline]` events. Authoritative tests and Git checkpoints remain strictly ordered.
@@ -72,6 +72,11 @@ generated, or skipped tests, prevents the test agent from changing product files
 the tests before implementation begins. Leaves without scenarios are rejected because their test
 gate would be undefined. The two supported ARC-Bench requirement trees omit scenario IDs by design,
 so the runner silently assigns stable IDs such as `REQ-1-1-1-SCN-1`.
+If the test agent's first turn fails scope, structure, or Playwright discovery validation, the
+runner sends a concise error back to the same session for exactly one repair turn. Plain errors
+are passed directly; errors containing stacks include only the two most recent stacks. The
+workspace stays private until the repaired tests pass every validation. A second failure ends
+the test phase and is logged.
 
 The implementation runs in a separate persistent session. All scenario files and Playwright/DB
 test infrastructure are hash-protected. The runner calls the Playwright CLI directly, builds the
@@ -130,7 +135,8 @@ rejected. There is no post-commit test run.
 Failures are printed to standard error with node, phase, stage, and exception type. The runner also
 emits best-effort ARC runtime events (`test-failed`, `implement-failed`, or `run-failed`) and requests
 a log refresh. Failed test-gate attempts are logged even when a later repair succeeds. In particular,
-test-agent changes outside its allowed paths report the complete unexpected-file list before exit.
+test-agent changes outside its allowed paths report the complete unexpected-file list to its one
+repair turn, or before exit if that repair also fails.
 Runtime-event failures are reported as log warnings and never replace the original error.
 
 The bundled `skills/` directory is copied to `.codex/skills/` in the output project. Codex is told
