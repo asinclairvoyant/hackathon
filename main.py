@@ -374,14 +374,14 @@ def _shared_developer_instructions(skills_dir: Path) -> str:
 
 def _test_developer_instructions(skills_dir: Path, *, implementation_snapshot: bool = False) -> str:
     snapshot_description = (
-        "The directory .runtime/template is a read-only application snapshot captured after the "
-        "previous top-level requirement was committed. Completed implementation code from that "
-        "boundary is also copied into this test workspace for inspection. Neither copy refreshes "
-        "during the current top-level requirement; do not change product code."
+        "The directory .runtime/template is a read-only application snapshot through the leaf "
+        "two positions before this one. Its implementation code and prior tests are also copied "
+        "into this test workspace for inspection. The immediately preceding leaf is excluded. "
+        "Do not change product code or prior tests."
         if implementation_snapshot else
-        "The directory .runtime/template is a read-only snapshot of this run's initial application, "
-        "captured before any leaf agent runs. You may inspect its original template code, fixtures, "
-        "and testing configuration. It contains no later implementation changes."
+        "The directory .runtime/template is a read-only baseline application snapshot, "
+        "captured before the first leaf's tests. You may inspect its original code, fixtures, "
+        "and testing configuration. It contains no leaf implementation or test changes."
     )
     return textwrap.dedent(
         f"""
@@ -402,6 +402,13 @@ def _test_developer_instructions(skills_dir: Path, *, implementation_snapshot: b
         derive expectations from the supplied scenarios. The local backend/playwright.config.js is
         copied from that frozen template. Use page.goto('/') and other relative navigation with
         its configured baseURL; never invent localhost ports, absolute base URLs or BASE_URL fallbacks.
+        Before writing each scenario test, inspect backend/src/database/seed_db.js and the E2E
+        database setup to identify the rows actually present after the runner resets and seeds
+        the database. In the Playwright test, create every other required GIVEN-state prerequisite
+        through the application's UI, then assert that the UI shows the intended starting state
+        before testing the scenario action. Make the preparation flow executable and repeatable;
+        never assume an unseeded record exists or replace UI preparation with direct database
+        writes, API calls, hard-coded IDs, or changes to the global seed.
         Do not modify package manifests, dependencies, Playwright configuration, or the template.
         The runner manages dependencies and checks discovery against the real app.
         Register exactly one traceability test record per scenario and set its scenario_id.
@@ -655,12 +662,12 @@ def _test_prompt(
         for spec in test_specs
     ]
     snapshot_guidance = (
-        "A read-only snapshot of implementation code committed before this top-level requirement "
-        "is available at .runtime/template, with a copy of product files in this workspace. "
-        "It does not include later implementation work in this top-level requirement."
+        "A read-only snapshot through the leaf two positions before this one is available at "
+        ".runtime/template, with a copy of product files and prior tests in this workspace. "
+        "It excludes the immediately preceding leaf's implementation and tests."
         if implementation_snapshot else
-        "A read-only frozen initial template is available at .runtime/template. You may read its "
-        "original code and testing configuration, but cannot access later implementation work."
+        "A read-only baseline snapshot is available at .runtime/template. You may read its "
+        "original code and testing configuration, but cannot access leaf implementation work."
     )
     return textwrap.dedent(
         f"""
@@ -697,6 +704,16 @@ def _test_prompt(
         `test(...)` cases covering only its matching scenario's GIVEN/WHEN/THEN behavior. Split a
         scenario into multiple test cases whenever useful. Use accessible roles and names from the
         requirement instead of implementation-specific selectors.
+
+        Mandatory test-data preparation: first read backend/src/database/seed_db.js and
+        backend/src/database/prepare_e2e.js in this workspace. Determine which prerequisite
+        records the runner's reset-and-seed step provides for each scenario. For anything else,
+        write Playwright steps that create the required starting state through the application's
+        UI, and verify that state through the UI before the WHEN action. This preparation must
+        work on a fresh seeded database on every run; do not merely assume data from a prior test
+        or modify the shared seed file. If the needed UI belongs to the immediately preceding
+        leaf and is absent from your snapshot, use the requirement contract and available prior
+        tests to write that UI flow; test discovery does not prove the flow works at runtime.
 
         {snapshot_guidance} You cannot access the live implementation or raw requirement files.
         Build acceptance expectations from the supplied requirement context, not from snapshot
@@ -993,13 +1010,16 @@ def _prepare_checkpoint_repo(output_dir: Path, skills_dir: Path) -> None:
     )
 
 
-def _git_handoff(output_dir: Path) -> str:
+def _git_handoff(output_dir: Path, *, revision: str | None = None) -> str:
     commands = (
-        ("status", ["git", "status", "--short"]),
-        ("recent commits", ["git", "log", "-5", "--oneline"]),
+        ("status", ["git", "status", "--short"] if revision is None else None),
+        ("recent commits", ["git", "log", "-5", "--oneline", *([revision] if revision else [])]),
     )
     sections: list[str] = []
     for label, command in commands:
+        if command is None:
+            sections.append(f"{label}:\n(frozen snapshot)")
+            continue
         completed = subprocess.run(
             command,
             cwd=str(output_dir),
@@ -1025,6 +1045,28 @@ def _git_handoff(output_dir: Path) -> str:
 def _head(output_dir: Path, skills_dir: Path) -> str | None:
     value = _run_checkpoint(output_dir, skills_dir, "head").get("head")
     return str(value).strip() if value else None
+
+
+def _resume_test_snapshot_revision(output_dir: Path, preceding: RequirementModule) -> str:
+    """Find the checkpoint before the preceding leaf's tests were first committed."""
+    test_paths = [spec.test_file for spec in _scenario_test_specs(preceding)]
+    history = subprocess.run(
+        ["git", "log", "--first-parent", "--reverse", "--diff-filter=A", "--format=%H",
+         "HEAD", "--", *test_paths],
+        cwd=output_dir, capture_output=True, text=True,
+    )
+    commits = history.stdout.splitlines()
+    if history.returncode != 0 or not commits:
+        raise RuntimeError(f"Cannot locate the test checkpoint for {preceding.node_id}; "
+                           "a two-leaf-lag snapshot requires its Git history")
+    parent = subprocess.run(
+        ["git", "rev-parse", "--verify", f"{commits[0]}^"],
+        cwd=output_dir, capture_output=True, text=True,
+    )
+    if parent.returncode != 0:
+        raise RuntimeError(f"Cannot reconstruct the snapshot before {preceding.node_id}'s tests; "
+                           "the exported repository lacks earlier Git history")
+    return parent.stdout.strip()
 
 
 def _validate_scenario_tests(
@@ -2154,27 +2196,21 @@ class PreparedLeafTests:
     future: Future[None]
 
 
-def _top_level_requirement_id(module: RequirementModule) -> str:
-    """The direct child of ROOT containing this leaf, or the leaf itself."""
-    top_level = module.ancestor_path[1] if len(module.ancestor_path) > 1 else module.subtree
-    return str(top_level.get("id") or top_level.get("req_id") or module.node_id)
-
-
 class LeafTestPipeline:
     """One-leaf lookahead; background work never writes the authoritative tree."""
 
-    def __init__(self, requirements_dir: Path, output_dir: Path, skills_dir: Path, model: str | None, initial_template: Path):
+    def __init__(self, requirements_dir: Path, output_dir: Path, skills_dir: Path, model: str | None):
         self.requirements_dir = requirements_dir
         self.output_dir = output_dir
         self.skills_dir = skills_dir
         self.model = model
-        self.initial_template = initial_template
-        self.include_product_code = False
+        self.tooling_snapshot: Path | None = None
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="leaf-test")
         self.pending: PreparedLeafTests | None = None
         self.cancelled = Event()
 
-    def start(self, module: RequirementModule, completed_modules: list[RequirementModule], *, concurrent_implementation: bool = False) -> None:
+    def start(self, module: RequirementModule, completed_modules: list[RequirementModule],
+              snapshot_revision: str, *, concurrent_implementation: bool = False) -> None:
         if self.pending is not None:
             raise RuntimeError("Only one upcoming leaf may be prefetched")
         stage = "scenario_test_mapping"
@@ -2183,14 +2219,23 @@ class LeafTestPipeline:
             specs = _scenario_test_specs(module)
             allowed = {spec.test_file for spec in specs}
             stage = "test_prefetch_workspace"
-            # Capture tooling and Git handoff before the current implementation can edit them.
+            # Read the exact Git checkpoint before the preceding leaf's test commit.
+            freeze_kwargs = {"revision": snapshot_revision}
+            if self.tooling_snapshot is not None:
+                freeze_kwargs["tooling_source"] = self.tooling_snapshot
+            snapshot = freeze_initial_template(self.output_dir, self.requirements_dir,
+                                               **freeze_kwargs)
+            if (snapshot / "backend/node_modules").is_dir():
+                self.tooling_snapshot = snapshot / "backend/node_modules"
+            implementation_snapshot = module.index > 2
             workspace = prepare_agent_workspace(self.output_dir, self.requirements_dir, "test", allowed,
-                                                initial_template=self.initial_template,
-                                                include_product_code=self.include_product_code)
+                                                initial_template=snapshot,
+                                                include_product_code=True,
+                                                snapshot_revision=snapshot_revision)
             skills = workspace / ".codex" / "skills"
             prompt = _test_prompt(module, self.requirements_dir, list(completed_modules), skills,
-                                  _git_handoff(self.output_dir), specs,
-                                  implementation_snapshot=self.include_product_code)
+                                  _git_handoff(self.output_dir, revision=snapshot_revision), specs,
+                                  implementation_snapshot=implementation_snapshot)
             if concurrent_implementation:
                 prompt += ("\n\nThis is pipelined test preparation. The preceding leaf may still be "
                            "under implementation; prerequisite YAML describes the required contract, "
@@ -2198,10 +2243,10 @@ class LeafTestPipeline:
             stage = "test_agent_session_start"
             agent = IsolatedAgent(workspace, self.output_dir, self.requirements_dir, "test", allowed,
                                   self.model, _test_developer_instructions(
-                                      skills, implementation_snapshot=self.include_product_code,
+                                      skills, implementation_snapshot=implementation_snapshot,
                                   ))
             print(f"[codex][pipeline] Preparing tests {module.index}/{module.total}: {module.node_id} "
-                  f"({len(specs)} scenarios; isolated, deferred promotion)", flush=True)
+                  f"({len(specs)} scenarios; snapshot={snapshot_revision[:12]}; isolated, deferred promotion)", flush=True)
             future = self.executor.submit(self._generate, module, specs, agent, prompt)
             self.pending = PreparedLeafTests(module, specs, agent, future)
         except Exception as error:
@@ -2295,9 +2340,6 @@ def implement_modules(
     _checkpoint_dependency_repairs(output_dir, changed_locks)
     _set_failure_context(stage="runner_browser_setup")
     _ensure_playwright_browser(output_dir)
-    _set_failure_context(stage="freeze_initial_template")
-    initial_template = freeze_initial_template(output_dir, requirements_dir)
-    print(f"[codex] Frozen initial template captured: {initial_template}", flush=True)
     for completed in completed_modules:
         _validate_scenario_tests(output_dir, completed, _scenario_test_specs(completed))
     if completed_modules:
@@ -2312,11 +2354,18 @@ def implement_modules(
             _validate_scenario_tests(output_dir, modules[resume_completed], first_specs)
             reuse_first_tests = True
     with ExitStack() as agents:
-        pipeline = LeafTestPipeline(requirements_dir, output_dir, skills_dir, model, initial_template)
-        pipeline.include_product_code = resume_completed > 0
+        pipeline = LeafTestPipeline(requirements_dir, output_dir, skills_dir, model)
         agents.callback(pipeline.close)
         if resume_completed < len(modules) and not reuse_first_tests:
-            pipeline.start(modules[resume_completed], completed_modules)
+            if resume_completed:
+                snapshot_revision = _resume_test_snapshot_revision(
+                    output_dir, modules[resume_completed - 1],
+                )
+            else:
+                snapshot_revision = _head(output_dir, skills_dir)
+                if snapshot_revision is None:
+                    raise RuntimeError("Checkpoint repository has no baseline commit")
+            pipeline.start(modules[resume_completed], completed_modules, snapshot_revision)
         # modules already uses the stable, dependency-aware topological execution order.
         for position in range(resume_completed, len(modules)):
             module = modules[position]
@@ -2415,10 +2464,13 @@ def implement_modules(
                 model, _implement_developer_instructions(implementation_skills),
             )
             agents.callback(implementation_thread.close)
-            if position + 1 < len(modules) and (
-                _top_level_requirement_id(module) == _top_level_requirement_id(modules[position + 1])
-            ):
-                pipeline.start(modules[position + 1], completed_modules, concurrent_implementation=True)
+            if position + 1 < len(modules):
+                next_snapshot_revision = (
+                    _resume_test_snapshot_revision(output_dir, module)
+                    if reuse_tests else test_start_head
+                )
+                pipeline.start(modules[position + 1], completed_modules, next_snapshot_revision,
+                               concurrent_implementation=True)
             # Four counted implementation turns. Only a first-turn review request
             # before any gate is free; the one automatic review is also uncounted.
             max_attempts = 4
@@ -2671,21 +2723,6 @@ def implement_modules(
             )
             completed_modules.append(module)
             impact_files[module.node_id] = passed_product_files
-            if position + 1 < len(modules) and (
-                _top_level_requirement_id(module) != _top_level_requirement_id(modules[position + 1])
-            ):
-                next_module = modules[position + 1]
-                _set_failure_context(
-                    stage="top_level_test_snapshot_refresh", node_id=next_module.node_id, phase="test",
-                )
-                pipeline.initial_template = freeze_initial_template(output_dir, requirements_dir)
-                pipeline.include_product_code = True
-                print(
-                    f"[codex][pipeline] Refreshed test code snapshot after "
-                    f"{_top_level_requirement_id(module)} for {_top_level_requirement_id(next_module)}: "
-                    f"{pipeline.initial_template}", flush=True,
-                )
-                pipeline.start(next_module, completed_modules)
 
 
 def main() -> int:

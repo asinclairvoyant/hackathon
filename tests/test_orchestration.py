@@ -177,8 +177,8 @@ class RequirementContextTests(unittest.TestCase):
         boundary_instructions = main._test_developer_instructions(
             Path("/skills"), implementation_snapshot=True,
         )
-        self.assertIn("copy of product files in this workspace", boundary_prompt)
-        self.assertIn("previous top-level requirement was committed", boundary_instructions)
+        self.assertIn("copy of product files and prior tests in this workspace", boundary_prompt)
+        self.assertIn("two positions before this one", boundary_instructions)
         self.assertNotIn("never refreshes", boundary_instructions)
 
     def test_implementation_repair_prompts_keep_complete_case_failures(self):
@@ -581,6 +581,77 @@ class PlaywrightFailureDetailTests(unittest.TestCase):
 
 
 class KernelIsolationTests(unittest.TestCase):
+    def test_successive_snapshots_share_frozen_playwright_tooling(self):
+        with tempfile.TemporaryDirectory() as directory:
+            agent, _ = self.staged_agent(directory)
+            installed = agent.output_dir / "backend/node_modules"
+            for package in ("@playwright/test", "playwright", "playwright-core"):
+                folder = installed / package
+                folder.mkdir(parents=True)
+                (folder / "cli.js").write_text("frozen tooling")
+            first = freeze_initial_template(agent.output_dir, agent.requirements_dir)
+            second = freeze_initial_template(agent.output_dir, agent.requirements_dir,
+                                             tooling_source=first / "backend/node_modules")
+            for package in ("@playwright/test", "playwright", "playwright-core"):
+                first_file = first / "backend/node_modules" / package / "cli.js"
+                second_file = second / "backend/node_modules" / package / "cli.js"
+                self.assertEqual(first_file.stat().st_ino, second_file.stat().st_ino)
+                self.assertEqual(second_file.read_text(), "frozen tooling")
+
+    def test_resume_snapshot_uses_checkpoint_before_preceding_tests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            output.mkdir()
+            requirements = Path(directory) / "requirements"
+            requirements.mkdir()
+
+            def git(*args):
+                return subprocess.run(["git", *args], cwd=output, check=True,
+                                      capture_output=True, text=True).stdout.strip()
+
+            def commit(message):
+                git("add", "-A")
+                git("commit", "-qm", message)
+                return git("rev-parse", "HEAD")
+
+            git("init", "-q")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@localhost")
+            backend = output / "backend"
+            backend.mkdir()
+            (backend / "package.json").write_text('{"private":true}')
+            (backend / "playwright.config.js").write_text("module.exports={};\n")
+            app = backend / "app.js"
+            app.write_text("baseline")
+            baseline = commit("baseline")
+            a, b = leaf("A", index=1, total=3), leaf("B", index=2, total=3)
+            a_test = output / main._scenario_test_specs(a)[0].test_file
+            b_test = output / main._scenario_test_specs(b)[0].test_file
+            a_test.parent.mkdir(parents=True)
+            a_test.write_text("test A")
+            commit("custom tests A")
+            app.write_text("implementation A")
+            after_a = commit("custom implementation A")
+            b_test.parent.mkdir(parents=True)
+            b_test.write_text("test B")
+            commit("custom tests B")
+            app.write_text("implementation B")
+            commit("custom implementation B")
+
+            self.assertEqual(main._resume_test_snapshot_revision(output, a), baseline)
+            revision = main._resume_test_snapshot_revision(output, b)
+            self.assertEqual(revision, after_a)
+            snapshot = freeze_initial_template(output, requirements, revision=revision)
+            workspace = prepare_agent_workspace(
+                output, requirements, "test", set(), initial_template=snapshot,
+                include_product_code=True, snapshot_revision=revision,
+            )
+            self.assertEqual((workspace / "backend/app.js").read_text(), "implementation A")
+            self.assertEqual((workspace / a_test.relative_to(output)).read_text(), "test A")
+            self.assertFalse((workspace / b_test.relative_to(output)).exists())
+            self.assertNotIn("custom tests B", main._git_handoff(output, revision=revision))
+            self.assertNotIn("custom tests B", git("-C", str(workspace), "log", "-5", "--oneline"))
+
     def test_dependency_startup_check_reads_link_targets_and_fails_closed(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -607,7 +678,7 @@ class KernelIsolationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Sandbox cannot read linked dependency"):
                 verify_linked_dependencies(root / "workspace", "test")
 
-    def test_boundary_snapshot_copies_completed_product_code_but_not_prior_tests(self):
+    def test_leaf_snapshot_copies_completed_product_code_and_prior_tests(self):
         with tempfile.TemporaryDirectory() as directory:
             agent, test_path = self.staged_agent(directory)
             original = agent.output_dir
@@ -628,7 +699,8 @@ class KernelIsolationTests(unittest.TestCase):
                              "completed REQ1 implementation")
             self.assertEqual((workspace / ".runtime/template/backend/src/app.js").read_text(),
                              "completed REQ1 implementation")
-            self.assertFalse((workspace / old_test.relative_to(original)).exists())
+            self.assertEqual((workspace / old_test.relative_to(original)).read_text(),
+                             "prior acceptance test")
             self.assertFalse((workspace / ".env").exists())
             self.assertFalse((workspace / "requirements/requirements.yaml").exists())
             isolated = object.__new__(IsolatedAgent)
@@ -933,7 +1005,7 @@ class TestAgentRepairTests(unittest.TestCase):
                     self.closes += 1
 
             agent = Agent()
-            pipeline = main.LeafTestPipeline(root, root, root, None, root)
+            pipeline = main.LeafTestPipeline(root, root, root, None)
             try:
                 with patch.object(main, "_validate_playwright_discovery"):
                     pipeline._generate(module, specs, agent, "initial test prompt")
@@ -978,7 +1050,7 @@ class TestAgentRepairTests(unittest.TestCase):
                     pass
 
             agent = Agent()
-            pipeline = main.LeafTestPipeline(root, root, root, None, root)
+            pipeline = main.LeafTestPipeline(root, root, root, None)
             try:
                 with patch.object(main, "_validate_playwright_discovery", side_effect=[error, None]) as discovery:
                     pipeline._generate(module, specs, agent, "initial test prompt")
@@ -1015,7 +1087,7 @@ class TestAgentRepairTests(unittest.TestCase):
                     pass
 
             agent = Agent()
-            pipeline = main.LeafTestPipeline(root, root, root, None, root)
+            pipeline = main.LeafTestPipeline(root, root, root, None)
             try:
                 with patch.object(main, "_log_failure") as failure_log:
                     with self.assertRaisesRegex(RuntimeError, "must map to at least one test case"):
@@ -1230,15 +1302,15 @@ class PipelinedWorkflowTests(unittest.TestCase):
                         target = output / spec.test_file
                         target.parent.mkdir(parents=True, exist_ok=True)
                         target.write_text("const {test}=require('@playwright/test'); test('scenario',()=>{});\n")
-            head = ["baseline"]
+            head = ["implement A" if resume_completed else "baseline"]
             counter = [0]
             gate_counts = {}
             snapshot_count = [0]
 
-            def freeze(output_dir, requirements_dir):
+            def freeze(output_dir, requirements_dir, *, revision):
                 snapshot_count[0] += 1
                 snapshot = root / f"snapshot-{snapshot_count[0]}"
-                events.append(("snapshot", snapshot_count[0], head[0]))
+                events.append(("snapshot", snapshot_count[0], revision))
                 return snapshot
 
             def prepare(output, requirements, role, test_files, **kwargs):
@@ -1361,7 +1433,8 @@ class PipelinedWorkflowTests(unittest.TestCase):
 
             with patch.object(main, "_prepare_checkpoint_repo"), patch.object(main, "_ensure_dependencies", return_value=set()), patch.object(main, "_ensure_playwright_browser"), \
                 patch.object(main, "freeze_initial_template", side_effect=freeze), \
-                patch.object(main, "_head", side_effect=lambda *args: head[0]), patch.object(main, "_git_handoff", side_effect=lambda *args: head[0]), \
+                patch.multiple(main, _resume_test_snapshot_revision=lambda *args: "implement A",
+                               _head=lambda *args: head[0], _git_handoff=lambda *args, **kwargs: head[0]), \
                 patch.object(main, "prepare_agent_workspace", side_effect=prepare), patch.object(main, "IsolatedAgent", Agent), \
                 patch.object(main, "_validate_playwright_discovery"), patch.object(main, "_assert_test_phase_scope"), \
                 patch.object(main, "_run_checkpoint", side_effect=checkpoint), patch.object(main, "_workspace_hashes", side_effect=workspace_hashes), \
@@ -1385,26 +1458,26 @@ class PipelinedWorkflowTests(unittest.TestCase):
         self.assertEqual([event[1] for event in events if event[0] == "checkpoint"],
                          ["tests A", "implement A", "tests B", "implement B", "tests C", "implement C"])
 
-    def test_top_level_boundary_waits_for_commit_then_refreshes_test_code(self):
+    def test_each_leaf_uses_two_leaf_lag_across_top_level_boundary(self):
         events, error, _ = self.exercise()
         self.assertIsNone(error)
         snapshots = [event for event in events if event[0] == "snapshot"]
         self.assertEqual([(event[1], event[2]) for event in snapshots],
-                         [(1, "baseline"), (2, "implement B")])
+                         [(1, "baseline"), (2, "baseline"), (3, "implement A")])
         test_workspaces = [event for event in events if event[0] == "test_workspace"]
         self.assertEqual([(event[1], event[2].name, event[3]) for event in test_workspaces], [
-            ("A", "snapshot-1", False),
-            ("B", "snapshot-1", False),
-            ("C", "snapshot-2", True),
+            ("A", "snapshot-1", True),
+            ("B", "snapshot-2", True),
+            ("C", "snapshot-3", True),
         ])
-        self.assertLess(events.index(("checkpoint", "implement B")),
-                        events.index(test_workspaces[2]))
+        self.assertLess(events.index(test_workspaces[2]),
+                        events.index(("checkpoint", "implement B")))
         self.assertLess(events.index(test_workspaces[2]), events.index(("generated", "C")))
         b_prompt = next(event[2] for event in events if event[:2] == ("test_prompt", "B"))
         c_prompt = next(event[2] for event in events if event[:2] == ("test_prompt", "C"))
         self.assertIn("preceding leaf may still be under implementation", b_prompt)
-        self.assertNotIn("preceding leaf may still be under implementation", c_prompt)
-        self.assertIn("copy of product files in this workspace", c_prompt)
+        self.assertIn("preceding leaf may still be under implementation", c_prompt)
+        self.assertIn("copy of product files and prior tests in this workspace", c_prompt)
 
     def test_resume_reuses_current_tests_and_starts_next_prefetch(self):
         events, error, _ = self.exercise(resume_completed=1)
@@ -1414,6 +1487,7 @@ class PipelinedWorkflowTests(unittest.TestCase):
         self.assertEqual([event[1] for event in events if event[0] == "checkpoint"],
                          ["implement B", "tests C", "implement C"])
         self.assertIn(("generated", "C"), events)
+        self.assertIn(("snapshot", 1, "implement A"), events)
 
     def test_next_implementation_waits_for_late_tests(self):
         events, error, _ = self.exercise(late_tests=True)

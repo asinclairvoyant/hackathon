@@ -23,17 +23,16 @@ if one is present. It discovers leaf nodes depth-first, then applies a stable to
 every leaf dependency runs first while source order breaks ties. Test and implementation prompts
 contain only the current leaf's complete YAML, ancestor metadata, and recursively collected
 prerequisite nodes. Ancestor and prerequisite records omit `scenarios` and `children`. Unrelated
-completed leaves are not included. At session start the runner captures the authoritative Git
-status and five most recent commits, and requires the model to inspect its local Git status/log.
+completed leaves are not included. At session start the runner provides a Git handoff and requires
+the model to inspect its local Git status/log. Test-agent handoffs stop at their allowed snapshot.
 
 Every agent runs in a private workspace under an inherited Linux Landlock filesystem allowlist.
 Test agents can inspect a sanitized, read-only application snapshot at `.runtime/template`,
-including source, fixtures and testing configuration. The runner captures the initial snapshot
-before any leaf session. When execution moves to a different top-level requirement (for example,
-REQ1 to REQ2), it refreshes the snapshot only after the preceding leaf's implementation commit,
-and copies all completed product code from that snapshot into the new group's test workspaces.
-The snapshot stays fixed within each top-level group; concurrent implementation changes cannot
-leak into a prefetched test agent. Original requirements, environment/secret files, runtime events
+including source, prior acceptance tests, fixtures and testing configuration. Each leaf gets a
+snapshot from the Git checkpoint immediately before the preceding leaf's tests were committed.
+For leaf N, this includes implementation and tests only through leaf N-2; the first two leaves see
+the baseline. Product code and prior tests from that snapshot are copied into the test workspace.
+Original requirements, environment/secret files, runtime events
 and original Git objects are excluded. Implementation agents read the latest application and tests.
 Both roles are denied access to the authoritative project and original requirements files through
 absolute paths, symlinks, and original Git objects. Their Git histories preserve recent commit
@@ -41,17 +40,15 @@ messages using sanitized trees; local hashes differ from the authoritative runne
 The runner imports permitted changes and records the real project commits. Linux with Landlock
 ABI >= 3 is required; unavailable isolation is a fatal setup error, never an unrestricted fallback.
 
-Test generation uses a one-leaf pipeline in this same stable topological order: within one
-top-level requirement, while leaf N is being implemented (including repair/review and test gates),
-the test agent prepares leaf N+1 in its own restricted workspace. Across top-level requirements,
-preparation of the first leaf waits for the preceding implementation commit and snapshot refresh;
-it does not overlap that implementation. The first leaf's tests run before its implementation. Future test
+Test generation uses a one-leaf pipeline in this same stable topological order: while leaf N is
+being implemented (including repair/review and test gates), the test agent prepares leaf N+1 in
+its own restricted workspace, including across top-level requirement boundaries. The first leaf's
+tests run before its implementation. Future test
 files, traceability changes and local test commits remain private until leaf N passes all required
 gates and its authoritative implementation checkpoint is complete. Only then does the runner await
 and promote leaf N+1's validated tests, checkpoint them, and start its implementation from the
-latest application state. The prefetched test agent's Git handoff is a preparation-time snapshot;
-when preparation overlaps implementation within a group, it is told that prerequisites may still
-be unfinished. There is at most one
+latest application state. The prefetched test agent's Git handoff is limited to its frozen Git
+revision; it is told that the preceding leaf may still be unfinished. There is at most one
 upcoming test job, not speculative implementation or reordering of dependent leaves. A current
 implementation's retryable test failures leave prefetched tests staged throughout its counted
 opportunities and any test reviews. Only a terminal run failure cancels unfinished

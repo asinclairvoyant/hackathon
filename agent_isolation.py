@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import io
 import json
 import os
 import signal
@@ -14,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tarfile
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -106,7 +108,7 @@ def _merge_test_traceability(source: Path, target: Path) -> None:
     target.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def _initialize_sanitized_git(workspace: Path, original: Path) -> None:
+def _initialize_sanitized_git(workspace: Path, original: Path, *, revision: str | None = None) -> None:
     def git(*args: str, input: str | None = None) -> str:
         result = subprocess.run(["git", *args], cwd=workspace, input=input, text=True, capture_output=True, check=True)
         return result.stdout.strip()
@@ -116,7 +118,10 @@ def _initialize_sanitized_git(workspace: Path, original: Path) -> None:
     git("config", "user.email", "agent@arcbench.local")
     git("add", "-A")
     tree = git("write-tree")
-    history = subprocess.run(["git", "log", "-5", "--format=%B%x00"], cwd=original, text=True, capture_output=True, check=True).stdout
+    command = ["git", "log", "-5", "--format=%B%x00"]
+    if revision is not None:
+        command.append(revision)
+    history = subprocess.run(command, cwd=original, text=True, capture_output=True, check=True).stdout
     messages = [message.strip() for message in history.split("\0") if message.strip()]
     parent: str | None = None
     for message in reversed(messages or ["ARC-Bench isolated baseline"]):
@@ -183,18 +188,48 @@ def _copy_test_tooling(source: Path, target: Path) -> None:
     (executables / "playwright-test").symlink_to("../@playwright/test/cli.js")
 
 
-def freeze_initial_template(output_dir: Path, requirements_dir: Path) -> Path:
-    """Freeze a sanitized application snapshot for one top-level requirement group."""
+def freeze_initial_template(output_dir: Path, requirements_dir: Path, *, revision: str | None = None,
+                            tooling_source: Path | None = None) -> Path:
+    """Freeze a sanitized application snapshot, optionally at an exact Git checkpoint."""
     snapshot = Path(tempfile.mkdtemp(prefix="arcbench-initial-template-"))
-    for relative in sorted(git_files(output_dir)):
-        source = output_dir / relative
-        if (relative.startswith((".arc/", ".runtime/")) or source.name == ".env"
-                or source.name.startswith(".env.") or _raw_requirement(source, requirements_dir)):
-            continue
-        if source.is_file():
-            _copy_file(source, snapshot / relative)
+    if revision is None:
+        for relative in sorted(git_files(output_dir)):
+            source = output_dir / relative
+            if (relative.startswith((".arc/", ".runtime/")) or source.name == ".env"
+                    or source.name.startswith(".env.") or _raw_requirement(source, requirements_dir)):
+                continue
+            if source.is_file():
+                _copy_file(source, snapshot / relative)
+    else:
+        archive = subprocess.run(
+            ["git", "archive", "--format=tar", revision], cwd=output_dir, capture_output=True,
+        )
+        if archive.returncode != 0:
+            raise RuntimeError(f"Cannot freeze Git revision {revision}: {archive.stderr.decode(errors='replace').strip()}")
+        with tarfile.open(fileobj=io.BytesIO(archive.stdout), mode="r:") as tree:
+            for member in tree:
+                relative = member.name
+                path = Path(relative)
+                if (member.isdir() or relative.startswith((".arc/", ".runtime/"))
+                        or path.name == ".env" or path.name.startswith(".env.")
+                        or path.name.lower() in {"requirements.yaml", "requirements.yml"}):
+                    continue
+                if (path.is_absolute() or ".." in path.parts or not member.isfile()):
+                    raise RuntimeError(f"Unsafe file in Git snapshot {revision}: {relative}")
+                target = snapshot / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                source = tree.extractfile(member)
+                if source is None:
+                    raise RuntimeError(f"Cannot read Git snapshot file: {relative}")
+                with source, target.open("wb") as destination:
+                    shutil.copyfileobj(source, destination)
     tooling = output_dir / "backend/node_modules"
-    if tooling.is_dir():
+    if tooling_source is not None and tooling_source.is_dir():
+        # Snapshots live together under /tmp, so hard links avoid recopying Playwright
+        # packages for every leaf while retaining immutable, sandbox-readable tooling.
+        shutil.copytree(tooling_source, snapshot / "backend/node_modules",
+                        symlinks=True, copy_function=os.link)
+    elif tooling.is_dir():
         _copy_test_tooling(tooling, snapshot / "backend/node_modules")
     return snapshot
 
@@ -225,6 +260,7 @@ def prepare_agent_workspace(
     *,
     initial_template: Path | None = None,
     include_product_code: bool = False,
+    snapshot_revision: str | None = None,
 ) -> Path:
     workspace = Path(tempfile.mkdtemp(prefix=f"arcbench-{role}-"))
     # Do not grant runtime directories which contain the authoritative project.
@@ -241,7 +277,7 @@ def prepare_agent_workspace(
         paths = {
             path for path in paths
             if path.startswith(".codex/skills/") or path == ".gitignore" or path in test_files
-            or (include_product_code and _test_snapshot_product_path(path))
+            or (include_product_code and (_test_snapshot_product_path(path) or path.startswith("backend/test-e2e/")))
         }
         product_paths = {path for path in paths if _test_snapshot_product_path(path)} if include_product_code else set()
         if include_product_code and not product_paths:
@@ -283,7 +319,7 @@ def prepare_agent_workspace(
                 _link_dependency_packages(source, target)
             else:
                 _link_dependency_packages(source, target)
-    _initialize_sanitized_git(workspace, output_dir)
+    _initialize_sanitized_git(workspace, output_dir, revision=snapshot_revision)
     return workspace
 
 
@@ -291,8 +327,8 @@ class IsolatedAgent:
     """One persistent Codex thread in a restricted worker process.
 
     The authoritative project is never accessible to the worker. Synchronization
-    is performed by the trusted runner between turns; test workspaces receive only
-    a frozen snapshot, refreshed at top-level requirement boundaries.
+    is performed by the trusted runner between turns; each test workspace receives
+    a frozen snapshot through the leaf two positions before its own.
     """
 
     def __init__(self, workspace: Path, output_dir: Path, requirements_dir: Path, role: str, test_files: set[str], model: str | None, instructions: str, *, requirement_nodes: dict[str, dict[str, object]] | None = None):
