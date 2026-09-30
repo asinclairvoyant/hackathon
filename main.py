@@ -492,6 +492,11 @@ def _implement_developer_instructions(skills_dir: Path) -> str:
         leaf and leave the application runnable. Follow the shared design's technical boundaries
         where they fit the leaf. If a design choice conflicts with the supplied YAML or existing
         product behavior, satisfy the requirement and explain the deviation; do not edit the design.
+        Before adding new modules or components, inspect the existing starter application and
+        completed implementation. Prefer reusing or extending suitable routes, services, domain
+        logic, database helpers, API helpers, and shared UI components over creating parallel
+        versions. If an existing piece cannot satisfy the leaf's requirements, adapt or replace it
+        as needed; never force reuse at the expense of correctness.
 
         {_shared_developer_instructions(skills_dir)}
 
