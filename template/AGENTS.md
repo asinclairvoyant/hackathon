@@ -8,6 +8,10 @@ test and runner restrictions.
 Build each feature from the current requirement's observable behavior. Keep HTTP
 handlers thin, put data changes and decisions in feature services, and keep UI
 components focused on presentation. Reuse `backend/src/platform`,
-`backend/src/database`, and `frontend/src/ui` where they fit. Add domain entities,
-routes, labels, fixtures, and permission rules only after the current requirement
-supplies them. Do not infer future requirements from this scaffold.
+`backend/src/database`, `frontend/src/ui`, and `frontend/src/hooks` where they fit.
+For selectable controls, check the supplied combobox, menu, and multi-select
+patterns before writing new keyboard and focus handling. For forms and lists,
+consider the state hooks; for permissions, compute action results from the same
+server decision function used to guard writes. Add domain entities, routes,
+labels, fixtures, and permission rules only after the current requirement supplies
+them. Do not infer future requirements from this scaffold.

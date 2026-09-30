@@ -3,6 +3,8 @@
 This template is a single-port web application. The frontend is built with Vite and React, and the backend is an Express server that serves both `/api/*` routes and the compiled frontend from `frontend/dist`.
 
 See `ARCHITECTURE.md` for the task-neutral module boundaries and implementation workflow.
+The tests bundled with this template cover only its reusable components and infrastructure;
+they do not encode or validate requirements of any particular task.
 
 ## Project Layout
 
@@ -14,6 +16,7 @@ See `ARCHITECTURE.md` for the task-neutral module boundaries and implementation 
 - `backend/src/database/migrations/`: ordered, transactional schema migrations.
 - `frontend/src/ui/`: accessible, task-neutral interface primitives.
 - `frontend/src/hooks/`: reusable client state helpers.
+- `frontend/src/permissions/`: display helpers for server-computed action results.
 
 ## Architecture for new requirements
 
@@ -40,15 +43,20 @@ Reusable modules already available:
 
 - `backend/src/platform/http.js`: HTTP errors and a JSON error handler.
 - `backend/src/platform/validation.js`: normalization and accumulated field errors.
-- `backend/src/platform/authorization.js`: explicit actor/action/resource checks.
+- `backend/src/platform/authorization.js`: explicit actor/action/resource checks
+  and caller-specified action results. Writes must still check authorization on the server.
 - `backend/src/platform/cookies.js`: generic HTTP cookie encoding and reading.
 - `backend/src/platform/pagination.js`: bounded list parameters.
 - `backend/src/database/migrations/`: a transaction-safe migration runner. Add a
   migration only after a requirement defines the needed data; never edit an
   already-applied migration.
-- `frontend/src/ui/`: buttons, fields, dialogs, tabs, list states, and navigation.
+- `frontend/src/ui/`: buttons, fields, dialogs, tabs, list states, navigation,
+  combobox, menu, and multi-select controls. Callers supply labels, options, and behavior.
 - `frontend/src/hooks/useAsyncResource.ts`: loading, error, and refresh state;
   pass a changed `key` when the requested resource changes.
+- `frontend/src/hooks/useFormState.ts`: submission, field errors, reset, and dirty state.
+- `frontend/src/hooks/useUrlListState.ts`: caller-declared URL query state and
+  abortable list loading; filter and sort semantics remain with the feature.
 
 These are mechanisms, not a product model. There are no predeclared business tables,
 routes, pages, roles, sample records, or feature-specific fixtures in this template.
