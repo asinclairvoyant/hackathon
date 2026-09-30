@@ -713,6 +713,8 @@ def _module_prompt(
         ```
 
         Your first shell checks must be `git status --short` and `git log -5 --oneline`.
+        After those checks, read README.md and ARCHITECTURE.md in the application workspace for
+        task-neutral scaffold guidance before changing product code.
         Implement the requirement and use the leaf test command for diagnostics, but do not
         commit in this turn; the runner owns the current/local/global gates. Direct Playwright
         runs do not inject optional custom seed files, so a failure caused only by missing

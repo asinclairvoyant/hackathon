@@ -289,6 +289,7 @@ class RequirementContextTests(unittest.TestCase):
         self.assertIn("Before adding new modules or components, inspect the existing starter application", prompts[0])
         self.assertIn("Prefer reusing or extending suitable routes, services, domain", prompts[0])
         self.assertIn("never force reuse at the expense of correctness", prompts[0])
+        self.assertIn("read README.md and ARCHITECTURE.md in the application workspace", prompts[1])
         self.assertIn(".runtime/template", test_prompt)
         self.assertIn("page.goto('/')", test_prompt)
         self.assertIn("no files or changes outside these listed test files", test_prompt)
