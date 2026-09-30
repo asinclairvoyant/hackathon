@@ -135,24 +135,8 @@ def parse_args() -> argparse.Namespace:
 
 
 def copy_template_contents(template_dir: Path, output_dir: Path) -> None:
-    """Copy the bundled template's children into the output directory."""
-    standard_app = all(
-        (output_dir / directory / "package.json").is_file()
-        for directory in ("frontend", "backend")
-    )
-    custom_app = (output_dir / "deploy.sh").is_file()
-    if standard_app or custom_app:
-        # ARC-Bench places an evolution baseline directly in output_dir. Never
-        # merge starter files into an existing application: copytree's default
-        # behavior would overwrite same-named product files before Git can
-        # record or protect them.
-        return
-
+    """Overlay the bundled template onto the output directory, even if an app exists."""
     if not template_dir.is_dir():
-        # ARC-Bench assembles the authoritative task template before invoking
-        # the agent (and evolution runs already contain the previous-stage
-        # application). Reference archives intentionally omit a duplicate
-        # template directory, so preserve the prepared output in that case.
         raise FileNotFoundError(f"Starter template directory not found: {template_dir}")
 
     output_dir.mkdir(parents=True, exist_ok=True)

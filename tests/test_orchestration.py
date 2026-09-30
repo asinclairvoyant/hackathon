@@ -24,6 +24,31 @@ def leaf(node_id: str, dependencies: list[str] | None = None, index: int = 1, to
     return main.RequirementModule(index, total, node_id, node_id, node)
 
 
+class TemplateCopyTests(unittest.TestCase):
+    def test_bundled_template_overlays_existing_application(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / 'template'
+            output = root / 'output'
+            for base in (template, output):
+                (base / 'frontend').mkdir(parents=True)
+                (base / 'backend').mkdir()
+            (template / 'frontend/package.json').write_text('bundled frontend')
+            (template / 'backend/package.json').write_text('bundled backend')
+            (template / 'template.yaml').write_text('metadata')
+            (output / 'frontend/package.json').write_text('platform frontend')
+            (output / 'backend/package.json').write_text('platform backend')
+            (output / 'deploy.sh').write_text('platform deploy')
+            (output / 'backend/keep.js').write_text('keep')
+
+            main.copy_template_contents(template, output)
+
+            self.assertEqual((output / 'frontend/package.json').read_text(), 'bundled frontend')
+            self.assertEqual((output / 'backend/package.json').read_text(), 'bundled backend')
+            self.assertEqual((output / 'backend/keep.js').read_text(), 'keep')
+            self.assertFalse((output / 'template.yaml').exists())
+
+
 class DependencySetupTests(unittest.TestCase):
     def setup_project(self, directory):
         root = Path(directory)

@@ -4,9 +4,10 @@ This template is a single-port web application. The frontend is built with Vite 
 
 ## Project Layout
 
-- `frontend/`: React, Vite, Tailwind, Vitest, and frontend tests.
+- `frontend/`: React, Vite, Tailwind, Vitest, and frontend tests. `src/components/` contains reusable UI primitives; `src/features/` is reserved for application features.
 - `backend/`: Express, SQLite runtime helpers, backend Vitest tests, and Playwright E2E tests.
-- `backend/src/app.js`: Express app, `/api/health`, static frontend hosting, and SPA fallback.
+- `backend/src/app.js`: Express app composition. Generic routes live in `src/routes/`; static frontend hosting and SPA fallback live in `src/core/serve_frontend.js`.
+- `backend/src/domain/` and `backend/src/services/`: reserved for application-specific logic created during implementation.
 - `backend/src/index.js`: Backend process entrypoint.
 
 ## Prerequisites
