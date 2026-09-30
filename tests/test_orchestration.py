@@ -53,6 +53,101 @@ class TemplateCopyTests(unittest.TestCase):
             self.assertFalse((output / 'template.yaml').exists())
 
 
+class DesignPhaseTests(unittest.TestCase):
+    def test_design_runs_before_leaf_work_and_commits_only_document(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output, requirements = root / "output", root / "requirements"
+            output.mkdir()
+            requirements.mkdir()
+            (requirements / "requirements.yaml").write_text(
+                "id: ROOT\nchildren:\n- id: REQ-1\n  description: full design input\n"
+            )
+            (output / "README.md").write_text("starter application")
+            for command in (
+                ["git", "init", "-q"],
+                ["git", "config", "user.name", "Test"],
+                ["git", "config", "user.email", "test@localhost"],
+                ["git", "add", "README.md"],
+                ["git", "commit", "-qm", "baseline"],
+            ):
+                subprocess.run(command, cwd=output, check=True)
+
+            class DesignAgent:
+                def __init__(self, workspace, output_dir, requirements_dir, role,
+                             allowed_files, model, instructions):
+                    self.workspace, self.output_dir = workspace, output_dir
+                    self.process = SimpleNamespace(poll=lambda: None)
+                    self.assertEqual = unittest.TestCase().assertEqual
+                    self.assertEqual(role, "design")
+                    self.assertEqual(allowed_files, {main.DESIGN_DOCUMENT})
+                    self.assertEqual((workspace / "README.md").read_text(), "starter application")
+                    self.assertEqual(
+                        (workspace / "requirements.yaml").read_bytes(),
+                        (requirements_dir / "requirements.yaml").read_bytes(),
+                    )
+
+                def run(self, prompt, *, sync=True):
+                    self.assertEqual(sync, False)
+                    assert "./requirements.yaml" in prompt
+                    assert "full design input" not in prompt
+                    target = self.workspace / main.DESIGN_DOCUMENT
+                    target.parent.mkdir(parents=True)
+                    target.write_text(
+                        "# Architecture\n\nUse one authoritative state and atomic mutation boundary. "
+                        "Keep rendering and storage separate. Preserve behavior across reloads.\n"
+                    )
+                    return SimpleNamespace(error=None)
+
+                def sync_changes(self):
+                    target = self.output_dir / main.DESIGN_DOCUMENT
+                    target.parent.mkdir(parents=True)
+                    target.write_bytes((self.workspace / main.DESIGN_DOCUMENT).read_bytes())
+
+                def close(self):
+                    pass
+
+            with patch.object(main, "IsolatedAgent", DesignAgent):
+                main._run_design_phase(requirements, output, "test-model")
+            self.assertTrue((output / main.DESIGN_DOCUMENT).is_file())
+            committed = subprocess.run(
+                ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+                cwd=output, check=True, capture_output=True, text=True,
+            ).stdout.strip()
+            self.assertEqual(committed, main.DESIGN_DOCUMENT)
+            self.assertFalse((output / "requirements.yaml").exists())
+
+    def test_design_document_validation_rejects_missing_or_long_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaisesRegex(RuntimeError, "did not create"):
+                main._validate_design_document(root)
+            target = root / main.DESIGN_DOCUMENT
+            target.parent.mkdir(parents=True)
+            target.write_text("x" * 6001)
+            with self.assertRaisesRegex(RuntimeError, "100-6000"):
+                main._validate_design_document(root)
+
+    def test_design_agent_is_document_only_and_implement_cannot_edit_it(self):
+        agent = object.__new__(IsolatedAgent)
+        agent.baseline = {
+            "README.md": "original", "requirements.yaml": "original",
+            main.DESIGN_DOCUMENT: "original",
+        }
+        agent.role, agent.test_files = "design", {main.DESIGN_DOCUMENT}
+        self.assertEqual(
+            agent._changed_files({**agent.baseline, main.DESIGN_DOCUMENT: "revised"}),
+            {main.DESIGN_DOCUMENT},
+        )
+        with self.assertRaisesRegex(RuntimeError, "outside its leaf scope"):
+            agent._changed_files({**agent.baseline, "README.md": "revised"})
+        with self.assertRaisesRegex(RuntimeError, "outside its leaf scope"):
+            agent._changed_files({**agent.baseline, "requirements.yaml": "revised"})
+        agent.role = "implement"
+        with self.assertRaisesRegex(RuntimeError, "read-only"):
+            agent._changed_files({**agent.baseline, main.DESIGN_DOCUMENT: "revised"})
+
+
 class DependencySetupTests(unittest.TestCase):
     def setup_project(self, directory):
         root = Path(directory)
@@ -193,6 +288,10 @@ class RequirementContextTests(unittest.TestCase):
         self.assertIn("review findings", prompts[-1])
         test_prompt = main._test_prompt(current, Path("/requirements"), [], Path("/skills"), "handoff", specs)
         test_instructions = main._test_developer_instructions(Path("/skills"))
+        self.assertIn(main.DESIGN_DOCUMENT, test_instructions)
+        self.assertIn("NOT an acceptance oracle", test_instructions)
+        self.assertIn(main.DESIGN_DOCUMENT, prompts[0])
+        self.assertIn("Prefer reusing or extending suitable platform", prompts[0])
         self.assertIn(".runtime/template", test_prompt)
         self.assertIn("page.goto('/')", test_prompt)
         self.assertIn("no files or changes outside these listed test files", test_prompt)
@@ -669,6 +768,10 @@ class KernelIsolationTests(unittest.TestCase):
             commit("custom tests B")
             app.write_text("implementation B")
             commit("custom implementation B")
+            design = output / main.DESIGN_DOCUMENT
+            design.parent.mkdir(parents=True)
+            design.write_text("# Architecture\nShared run design\n")
+            commit("design after old snapshot revision")
 
             self.assertEqual(main._resume_test_snapshot_revision(output, a), baseline)
             revision = main._resume_test_snapshot_revision(output, b)
@@ -680,6 +783,8 @@ class KernelIsolationTests(unittest.TestCase):
                 include_product_code=True, snapshot_revision=revision,
             )
             self.assertEqual((workspace / "backend/app.js").read_text(), "implementation A")
+            self.assertEqual((workspace / main.DESIGN_DOCUMENT).read_text(),
+                             "# Architecture\nShared run design\n")
             self.assertEqual((workspace / a_test.relative_to(output)).read_text(), "test A")
             self.assertFalse((workspace / b_test.relative_to(output)).exists())
             self.assertNotIn("custom tests B", main._git_handoff(output, revision=revision))
@@ -1201,6 +1306,7 @@ class WorkflowTests(unittest.TestCase):
 
             self_outer = self
             with patch.object(main, "_prepare_checkpoint_repo"), patch.object(main, "_ensure_dependencies", return_value=set()), patch.object(main, "_ensure_playwright_browser"), \
+                patch.object(main, "_run_design_phase"), \
                 patch.object(main, "freeze_initial_template", return_value=root), \
                 patch.object(main, "_head", return_value="baseline"), patch.object(main, "_git_handoff", return_value="handoff"), \
                 patch.object(main, "prepare_agent_workspace", return_value=root), patch.object(main, "IsolatedAgent", Agent), \
@@ -1465,6 +1571,7 @@ class PipelinedWorkflowTests(unittest.TestCase):
                 }
 
             with patch.object(main, "_prepare_checkpoint_repo"), patch.object(main, "_ensure_dependencies", return_value=set()), patch.object(main, "_ensure_playwright_browser"), \
+                patch.object(main, "_run_design_phase"), \
                 patch.object(main, "freeze_initial_template", side_effect=freeze), \
                 patch.multiple(main, _resume_test_snapshot_revision=lambda *args: "implement A",
                                _head=lambda *args: head[0], _git_handoff=lambda *args, **kwargs: head[0]), \

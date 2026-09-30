@@ -20,6 +20,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+DESIGN_DOCUMENT = "docs/architecture.md"
+
 
 def enforce_landlock(workspace: Path, dependency_roots: list[Path]) -> None:
     if sys.platform != "linux":
@@ -154,6 +156,8 @@ def _link_dependency_packages(source: Path, target: Path) -> None:
 
 def verify_linked_dependencies(workspace: Path, role: str) -> list[str]:
     """Probe the package entrypoints actually needed by this role after sandboxing."""
+    if role == "design":
+        return []
     probes = [("backend", "@playwright/test", "cli.js")]
     if role != "test":
         probes.append(("frontend", "vite", "bin/vite.js"))
@@ -228,6 +232,12 @@ def freeze_initial_template(output_dir: Path, requirements_dir: Path, *, revisio
                     raise RuntimeError(f"Cannot read Git snapshot file: {relative}")
                 with source, target.open("wb") as destination:
                     shutil.copyfileobj(source, destination)
+    # A resumed run can select a pre-design Git revision for its two-leaf-lag
+    # test snapshot. The shared design is run-level guidance, not product code:
+    # keep it visible even when that older revision predates the design commit.
+    design_source = output_dir / DESIGN_DOCUMENT
+    if design_source.is_file():
+        _copy_file(design_source, snapshot / DESIGN_DOCUMENT)
     tooling = output_dir / "backend/node_modules"
     if tooling_source is not None and tooling_source.is_dir():
         # Snapshots live together under /tmp, so hard links avoid recopying Playwright
@@ -281,7 +291,7 @@ def prepare_agent_workspace(
         }
         paths = {
             path for path in paths
-            if path.startswith(".codex/skills/") or path == ".gitignore" or path in test_files
+            if path.startswith(".codex/skills/") or path in {".gitignore", DESIGN_DOCUMENT} or path in test_files
             or (include_product_code and (_test_snapshot_product_path(path) or path.startswith("backend/test-e2e/")))
         }
         product_paths = {path for path in paths if _test_snapshot_product_path(path)} if include_product_code else set()
@@ -315,7 +325,7 @@ def prepare_agent_workspace(
     ignore = workspace / ".gitignore"
     ignore.write_text((ignore.read_text() if ignore.exists() else "") + "\n.runtime/\nbackend/node_modules/\nfrontend/node_modules/\n")
     for relative in ("backend/node_modules", "frontend/node_modules"):
-        if role == "test" and relative.startswith("frontend"):
+        if role == "design" or (role == "test" and relative.startswith("frontend")):
             continue
         source = source_dir / relative
         if source.is_dir():
@@ -352,7 +362,7 @@ class IsolatedAgent:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, text=True,
             cwd=workspace, start_new_session=True,
         )
-        dependency_roots = [str((output_dir / path).resolve()) for path in ("backend/node_modules", "frontend/node_modules") if (output_dir / path).is_dir() and role != "test"]
+        dependency_roots = [str((output_dir / path).resolve()) for path in ("backend/node_modules", "frontend/node_modules") if (output_dir / path).is_dir() and role not in {"test", "design"}]
         if role == "test":
             frozen = initial_template_path(workspace)
             if frozen is None:
@@ -360,7 +370,7 @@ class IsolatedAgent:
                 raise RuntimeError("Test agent has no frozen initial template")
             dependency_roots.append(str(frozen.resolve()))
         browser_cache = Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or str(Path.home() / ".cache/ms-playwright"))
-        if role != "test" and browser_cache.is_dir():
+        if role not in {"test", "design"} and browser_cache.is_dir():
             dependency_roots.append(str(browser_cache.resolve()))
         for root in dependency_roots:
             if output_dir.resolve().is_relative_to(Path(root)) or requirements_dir.resolve().is_relative_to(Path(root)):
@@ -420,12 +430,19 @@ class IsolatedAgent:
 
     def _changed_files(self, current: dict[str, str]) -> set[str]:
         changed = {path for path in self.baseline.keys() | current.keys() if self.baseline.get(path) != current.get(path)}
-        if self.role in {"test", "test-review"}:
+        if self.role in {"test", "test-review", "design"}:
             allowed = self.test_files
             unexpected = {path for path in changed if path not in allowed and not (self.role == "test" and (path.startswith(".arc/traceability/") or path == ".gitignore"))}
             if unexpected:
                 raise RuntimeError(f"{self.role} agent modified files outside its leaf scope: {sorted(unexpected)}")
+        elif self.role == "implement" and DESIGN_DOCUMENT in changed:
+            raise RuntimeError(f"Implementation agent modified read-only {DESIGN_DOCUMENT}")
         return changed
+
+    def retry_unpromoted_design_turn(self) -> None:
+        if self.role != "design":
+            raise RuntimeError("Only design agents may retry an unpromoted design turn")
+        self.pending_snapshot = None
 
     def retry_unpromoted_test_turn(self) -> None:
         """Allow one repair turn without promoting the earlier test-agent result."""

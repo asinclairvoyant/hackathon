@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
 from typing import Any
-from agent_isolation import IsolatedAgent, prepare_agent_workspace, freeze_initial_template
+from agent_isolation import DESIGN_DOCUMENT, IsolatedAgent, prepare_agent_workspace, freeze_initial_template
 
 import yaml
 
@@ -50,6 +50,7 @@ def _implementation_test_policy() -> str:
     return (
         "Protected test infrastructure: NEVER edit, delete, rename, bypass or replace these files:\n"
         f"{paths}\n- ALL scenario files under backend/test-e2e/**/*.spec.js (including earlier leaves).\n"
+        f"The shared design document {DESIGN_DOCUMENT} is also read-only.\n"
         "Use backend/playwright.config.js's baseURL and server settings as the runtime contract. "
         "Do not change test configuration or application ports just to accommodate a test's "
         "invented absolute URL. Fix product behavior, or request review of a concrete test defect.\n"
@@ -342,8 +343,11 @@ def _shared_developer_instructions(skills_dir: Path) -> str:
 
         The runner supplies the current leaf, its ancestors, and transitive prerequisite nodes in
         the prompt. Original requirement files are inaccessible at the OS level. Use only the
-        supplied requirement context. Inspect `git status --short` and `git log -5 --oneline`
-        before editing. The workspace has a sanitized Git history with preserved commit messages;
+        supplied requirement context and the shared design document at {DESIGN_DOCUMENT}.
+        Read that document before working, but the supplied requirement YAML is authoritative
+        whenever it conflicts with the design. Never modify or delete the design document.
+        Inspect `git status --short` and `git log -5 --oneline` before editing.
+        The workspace has a sanitized Git history with preserved commit messages;
         original object hashes appear in the runner handoff.
 
         ARC-Bench skills are available in {skills_dir}:
@@ -354,6 +358,57 @@ def _shared_developer_instructions(skills_dir: Path) -> str:
         runner events or traceability JSON when a bundled script covers the action.
         """
     ).strip()
+
+
+def _design_developer_instructions() -> str:
+    return textwrap.dedent(
+        f"""
+        You are the architecture design agent for this ARC-Bench run. Before any remaining leaf
+        agent starts, read the current application's source, package manifests, README, and
+        existing architecture guidance in this workspace. On a resumed run, some requirements
+        may already be implemented. A byte-for-byte copy of the complete original
+        requirements.yaml is available at ./requirements.yaml in this private workspace. Use
+        your file tools to read it as needed; its contents are intentionally not in the initial
+        prompt. Do not modify it.
+
+        Your only persistent change is {DESIGN_DOCUMENT}. Do not change application source,
+        configuration, dependencies, tests, fixtures, or any other file. Do not create a commit;
+        the runner validates and commits the document. Keep it concise and actionable. Cover the
+        selected technical route, module ownership, data and mutation boundaries, cross-feature
+        invariants, and important risks or fallback decisions. Reuse the starter's general-purpose
+        capabilities where suitable; do not duplicate or contradict its existing guidance without
+        a requirement-driven reason. Do not write implementation code, reproduce YAML/scenarios,
+        prescribe acceptance-test steps or expected UI text, or turn architecture preferences
+        into behavioral requirements. The requirements remain authoritative. The document will
+        be visible to every later test, implementation, and review agent.
+        """
+    ).strip()
+
+
+def _design_prompt() -> str:
+    return textwrap.dedent(
+        f"""
+        Inspect ./requirements.yaml and the starter application, including README.md and
+        ARCHITECTURE.md, then write a brief global design document at {DESIGN_DOCUMENT}.
+        Target approximately 500-900 words and stay under 6,000 characters. Include a concrete
+        technical route, module/interface boundaries, state ownership and persistence rules,
+        cross-feature invariants, and the top risks or fallback decisions. Read the YAML
+        selectively with your own tools; do not copy its scenarios into the design. Use only the
+        supplied requirements and starter files; do not implement any requirement.
+        """
+    ).strip()
+
+
+def _validate_design_document(workspace: Path) -> str:
+    document_path = workspace / DESIGN_DOCUMENT
+    if document_path.is_symlink() or not document_path.is_file():
+        raise RuntimeError(f"Design agent did not create a regular {DESIGN_DOCUMENT}")
+    content = document_path.read_text(encoding="utf-8").strip()
+    if not 100 <= len(content) <= 6000:
+        raise RuntimeError(
+            f"Design document must contain 100-6000 characters, got {len(content)}"
+        )
+    return content
 
 
 def _test_developer_instructions(skills_dir: Path, *, implementation_snapshot: bool = False) -> str:
@@ -371,8 +426,11 @@ def _test_developer_instructions(skills_dir: Path, *, implementation_snapshot: b
         f"""
         You are the test agent for one ARC-Bench requirement leaf. Your only product change is to
         create the prescribed JavaScript Playwright acceptance-test files. Do not implement or
-        modify application behavior. Tests must express the supplied scenarios faithfully, not
-        merely inspect that source files or strings exist.
+        modify application behavior. Read the shared design document only to understand project
+        structure. It is NOT an acceptance oracle: test assertions must come from the supplied
+        leaf and ancestor/dependency YAML, never from architecture choices or future capabilities
+        mentioned in the design. Tests must express the supplied scenarios faithfully, not merely
+        inspect that source files or strings exist.
 
         {_shared_developer_instructions(skills_dir)}
 
@@ -416,7 +474,13 @@ def _implement_developer_instructions(skills_dir: Path) -> str:
     return textwrap.dedent(
         f"""
         You are the implementation agent for one ARC-Bench requirement leaf. Implement only that
-        leaf and leave the application runnable.
+        leaf and leave the application runnable. Follow the shared design's technical boundaries
+        where they fit the leaf. If a design choice conflicts with the supplied YAML or existing
+        product behavior, satisfy the requirement and explain the deviation; do not edit the design.
+        Before adding new modules or components, inspect the existing starter application and
+        completed implementation. Prefer reusing or extending suitable platform, database, API,
+        and shared UI modules over creating parallel versions. If an existing piece cannot satisfy
+        the leaf's requirements, adapt or replace it; never force reuse at the expense of correctness.
 
         {_shared_developer_instructions(skills_dir)}
 
@@ -441,7 +505,8 @@ def _test_review_developer_instructions(skills_dir: Path) -> str:
         invoked after an implementation agent's explicit review request or two consecutive failed gates.
         Determine whether the current or a previously completed
         leaf's acceptance tests faithfully encode the supplied scenarios, seed fixtures, and
-        observable product behavior. A failing test is not automatically a bad test.
+        observable product behavior. The shared design is background context, not a source of
+        test expectations. A failing test is not automatically a bad test.
 
         {_shared_developer_instructions(skills_dir)}
 
@@ -1033,6 +1098,78 @@ def _head(output_dir: Path, skills_dir: Path) -> str | None:
     return str(value).strip() if value else None
 
 
+def _run_design_phase(requirements_dir: Path, output_dir: Path, model: str | None) -> None:
+    _set_failure_context(stage="design_workspace", phase="design")
+    workspace = prepare_agent_workspace(
+        output_dir, requirements_dir, "design", {DESIGN_DOCUMENT},
+    )
+    source_yaml = requirements_dir / "requirements.yaml"
+    if not source_yaml.is_file():
+        raise FileNotFoundError(f"requirements.yaml not found: {source_yaml}")
+    shutil.copy2(source_yaml, workspace / "requirements.yaml")
+    agent = None
+    try:
+        _set_failure_context(stage="design_agent_session_start", phase="design")
+        agent = IsolatedAgent(
+            workspace, output_dir, requirements_dir, "design", {DESIGN_DOCUMENT},
+            model, _design_developer_instructions(),
+        )
+        prompt = _design_prompt()
+        for turn in (1, 2):
+            _set_failure_context(stage="design_agent_run", phase="design")
+            try:
+                result = agent.run(prompt, sync=False)
+                if getattr(result, "error", None) is not None:
+                    raise RuntimeError(f"Design agent failed: {result.error}")
+                _set_failure_context(stage="design_document_validation", phase="design")
+                content = _validate_design_document(workspace)
+                agent.sync_changes()
+                break
+            except Exception as error:
+                if turn == 2 or agent.process.poll() is not None:
+                    raise
+                print(
+                    f"[codex][design-repair] first_error={type(error).__name__}: {error}",
+                    file=sys.stderr, flush=True,
+                )
+                agent.retry_unpromoted_design_turn()
+                prompt = (
+                    f"Correct your design-only output. The previous turn failed validation: "
+                    f"{type(error).__name__}: {error}. Leave only {DESIGN_DOCUMENT} changed; "
+                    "keep it concise, avoid scenario/test expectations, and do not commit."
+                )
+        _set_failure_context(stage="design_checkpoint", phase="design")
+        staged = subprocess.run(
+            ["git", "add", "--", DESIGN_DOCUMENT],
+            cwd=output_dir, capture_output=True, text=True,
+        )
+        if staged.returncode != 0:
+            raise RuntimeError(f"Design checkpoint failed: {staged.stderr.strip() or staged.stdout.strip()}")
+        changed = subprocess.run(
+            ["git", "diff", "--cached", "--quiet", "HEAD", "--", DESIGN_DOCUMENT],
+            cwd=output_dir, capture_output=True, text=True,
+        )
+        if changed.returncode not in (0, 1):
+            raise RuntimeError(f"Design checkpoint diff failed: {changed.stderr.strip()}")
+        if changed.returncode == 1:
+            committed = subprocess.run(
+                ["git", "commit", "--only", "-m", "design: establish global architecture", "--", DESIGN_DOCUMENT],
+                cwd=output_dir, capture_output=True, text=True,
+            )
+            if committed.returncode != 0:
+                raise RuntimeError(
+                    f"Design checkpoint failed: {committed.stderr.strip() or committed.stdout.strip()}"
+                )
+        print(
+            f"[codex][design] Ready {DESIGN_DOCUMENT} ({len(content)} characters, "
+            f"checkpoint={'created' if changed.returncode == 1 else 'unchanged'}) "
+            f"before leaf agents start", flush=True,
+        )
+    finally:
+        if agent is not None:
+            agent.close()
+
+
 def _resume_test_snapshot_revision(output_dir: Path, preceding: RequirementModule) -> str:
     """Find the checkpoint before the preceding leaf's tests were first committed."""
     test_paths = [spec.test_file for spec in _scenario_test_specs(preceding)]
@@ -1117,7 +1254,7 @@ def _hash_paths(output_dir: Path, relative_paths: set[str]) -> dict[str, str]:
 
 
 def _protected_test_infrastructure_paths(output_dir: Path) -> set[str]:
-    paths = set(PROTECTED_TEST_INFRASTRUCTURE_FILES)
+    paths = {*PROTECTED_TEST_INFRASTRUCTURE_FILES, DESIGN_DOCUMENT}
     test_root = output_dir / "backend" / "test-e2e"
     if test_root.is_dir():
         paths.update(
@@ -2320,6 +2457,8 @@ def implement_modules(
     _set_failure_context(stage="checkpoint_repository_setup")
     _prepare_checkpoint_repo(output_dir, skills_dir)
 
+    if resume_completed < len(modules) and (resume_completed == 0 or not (output_dir / DESIGN_DOCUMENT).is_file()):
+        _run_design_phase(requirements_dir, output_dir, model)
     _set_failure_context(stage="runner_dependency_setup")
     changed_locks = _ensure_dependencies(output_dir)
     _set_failure_context(stage="runner_dependency_checkpoint")

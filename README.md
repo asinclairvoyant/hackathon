@@ -26,6 +26,16 @@ prerequisite nodes. Ancestor and prerequisite records omit `scenarios` and `chil
 completed leaves are not included. At session start the runner provides a Git handoff and requires
 the model to inspect its local Git status/log. Test-agent handoffs stop at their allowed snapshot.
 
+Before the first remaining leaf, a separate design agent receives a byte-for-byte copy of the
+complete `requirements.yaml` in its private workspace and reads it with file tools; the YAML is
+not embedded in its initial prompt. It also inspects the existing starter application and its
+general-purpose `ARCHITECTURE.md`. It may write only `docs/architecture.md`, a concise technical
+route and cross-feature contract. The runner validates and checkpoints that document before
+starting leaf agents. A resumed run reuses an existing design document or creates one if missing.
+The document is read-only to later agents and remains visible in test snapshots, including older
+snapshot revisions that predate its commit. Requirement YAML takes precedence over design choices;
+test agents may use the design to understand structure, never as an acceptance oracle.
+
 Every agent runs in a private workspace under an inherited Linux Landlock filesystem allowlist.
 Test agents can inspect a sanitized, read-only application snapshot at `.runtime/template`,
 including source, prior acceptance tests, fixtures and testing configuration. Each leaf gets a
