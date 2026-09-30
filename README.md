@@ -113,7 +113,8 @@ Implementation developer, initial-task and repair prompts explicitly forbid chan
 
 On any implementation turn, the implementation agent can call the native Codex dynamic tool
 `request_test_review(reason, evidence)` to report a concrete contradiction between a test and its
-scenario or runtime contract. The worker interrupts the implementation turn and returns the request
+scenario or runtime contract. The reason must name each disputed test as
+`node=<requirement ID> scenario=<scenario ID>`, including current-leaf tests. The worker interrupts the implementation turn and returns the request
 to the runner; requesting review cannot authorize test edits or a commit. Each leaf has up to four
 counted implementation turns: a runner gate or an explicit review request consumes one. If the
 very first turn requests review before any runner gate, that request is free once and four counted
@@ -130,9 +131,10 @@ test mapping.
 Implementation repair prompts use the same complete, per-case details from only the latest failed
 gate attempt, both before and after review. A review requested before any gate failure leaves the
 post-review repair prompt without a runner error report.
-It selects relevant test files in its isolated workspace and calls `read_requirement_node` to
-read authoritative YAML for selected current or completed leaves; the tool cannot return future
-leaves. Future-leaf tests and test infrastructure remain protected. The reviewer logs changed
+It selects relevant tests and projected YAML files under `review-requirements/` using ordinary
+Codex file tools. The workspace contains complete current and completed leaf requirements,
+their tests, and product code, but no future-leaf requirements or tests. Test infrastructure
+remains protected. The reviewer logs changed
 test paths. Scope, structure and discovery are revalidated, and any changed earlier leaf is
 forced into subsequent implementation gates, then the original implement session continues
 while counted turns remain, even if review changes nothing. A review request on the final counted

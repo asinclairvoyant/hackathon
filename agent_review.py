@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -11,13 +12,14 @@ from typing import Any
 from agent_transport import _safe_error_summary
 
 REVIEW_TOOL_NAME = "request_test_review"
-REQUIREMENT_TOOL_NAME = "read_requirement_node"
 REVIEW_TOOL = {
     "type": "function",
     "name": REVIEW_TOOL_NAME,
     "description": (
         "Request independent test review for the current leaf when a test appears "
         "to contradict its scenario or the frozen test runtime contract. Include concrete evidence. "
+        "In reason, name every disputed test as node=<requirement ID> scenario=<scenario ID>, "
+        "including tests from the current leaf. "
         "This ends the current implementation turn. The runner tracks the four counted turns; "
         "only a first-turn request before any gate is free. Review may be requested again on a "
         "later implementation turn, but a request on the final counted turn exits without "
@@ -33,27 +35,9 @@ REVIEW_TOOL = {
         "additionalProperties": False,
     },
 }
-REQUIREMENT_TOOL = {
-    "type": "function",
-    "name": REQUIREMENT_TOOL_NAME,
-    "description": (
-        "Read one authorized requirement node for test review. Omit node_id to list available "
-        "current and previously completed nodes with their test paths; provide node_id to "
-        "receive that node's authoritative YAML. Future nodes are unavailable."
-    ),
-    "inputSchema": {
-        "type": "object",
-        "properties": {"node_id": {"type": "string", "minLength": 1}},
-        "required": [],
-        "additionalProperties": False,
-    },
-}
-
-
 class TestReviewControl:
-    def __init__(self, role: str, requirement_nodes: dict[str, dict[str, Any]] | None = None):
+    def __init__(self, role: str):
         self.role = role
-        self.requirement_nodes = requirement_nodes or {}
         self.thread_id: str | None = None
         self.enabled = False
         self.request: dict[str, Any] | None = None
@@ -74,24 +58,6 @@ class TestReviewControl:
         if method != "item/tool/call":
             return {}
         params = params or {}
-        if params.get("tool") == REQUIREMENT_TOOL_NAME:
-            if self.role != "test-review" or params.get("threadId") != self.thread_id:
-                return self.response(False, error="Requirement reader is unavailable for this role or thread")
-            arguments = params.get("arguments")
-            if not isinstance(arguments, dict) or set(arguments) - {"node_id"}:
-                return self.response(False, error="Expected optional node_id only")
-            if "node_id" not in arguments:
-                return self.response(True, available_nodes=[
-                    {"id": node_id, "name": node["name"], "test_files": node["test_files"]}
-                    for node_id, node in self.requirement_nodes.items()
-                ])
-            node_id = arguments["node_id"]
-            if not isinstance(node_id, str) or node_id not in self.requirement_nodes:
-                return self.response(False, error="Requirement node is not authorized")
-            node = self.requirement_nodes[node_id]
-            print(f"[codex][test-review] read_requirement_node={node_id}", file=sys.stderr, flush=True)
-            return self.response(True, node_id=node_id, yaml=node["yaml"],
-                                 test_files=node["test_files"], scenario_tests=node.get("scenario_tests", []))
         if params.get("tool") != REVIEW_TOOL_NAME or params.get("threadId") != self.thread_id:
             return self.response(False, error="Unknown tool or wrong thread")
         if self.request is not None:
@@ -107,6 +73,8 @@ class TestReviewControl:
                 or any(not isinstance(item, str) or len(item) > 4000 for item in evidence)
                 or not isinstance(params.get("turnId"), str) or not params["turnId"]):
             return self.response(False, error="Invalid review reason, evidence or turn ID")
+        if not re.search(r"\bnode=\S+\s+scenario=\S+", reason):
+            return self.response(False, error="Review reason must include node=<ID> scenario=<ID>")
         self.request = {"reason": reason.strip(), "evidence": evidence, "turn_id": params["turnId"]}
         self.enabled = False
         print(f"[codex][test-review-request] thread={self.thread_id} "

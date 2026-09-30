@@ -276,6 +276,7 @@ def prepare_agent_workspace(
     initial_template: Path | None = None,
     include_product_code: bool = False,
     snapshot_revision: str | None = None,
+    review_yaml_files: dict[str, str] | None = None,
 ) -> Path:
     workspace = Path(tempfile.mkdtemp(prefix=f"arcbench-{role}-"))
     # Do not grant runtime directories which contain the authoritative project.
@@ -300,10 +301,32 @@ def prepare_agent_workspace(
     else:
         source_dir = output_dir
         paths = git_files(output_dir)
+        if role == "test-review":
+            paths = {
+                path for path in paths
+                if not (path.startswith("backend/test-e2e/requirements/")
+                        and path.endswith((".spec.js", ".seed.json"))
+                        and path not in test_files)
+            }
     for relative in sorted(paths):
         source = source_dir / relative
         if source.is_file() and not _raw_requirement(source, requirements_dir):
             _copy_file(source, workspace / relative)
+    if review_yaml_files is not None:
+        if role != "test-review":
+            raise RuntimeError("Only test reviewers may receive projected requirement YAML")
+        for relative, content in review_yaml_files.items():
+            path = Path(relative)
+            if (path.is_absolute() or ".." in path.parts or len(path.parts) != 2
+                    or path.parts[0] != "review-requirements" or path.suffix != ".yaml"):
+                raise RuntimeError(f"Unsafe review requirement path: {relative}")
+            target = workspace / path
+            if target.exists() or target.is_symlink():
+                raise RuntimeError(f"Review requirement projection collides with a product file: {relative}")
+            if target.parent.is_symlink():
+                raise RuntimeError(f"Review requirement projection collides with a symlink: {relative}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
     if role == "test" and include_product_code:
         for relative in sorted(product_paths):
             if hashlib.sha256((source_dir / relative).read_bytes()).digest() != hashlib.sha256(
@@ -346,7 +369,7 @@ class IsolatedAgent:
     a frozen snapshot through the leaf two positions before its own.
     """
 
-    def __init__(self, workspace: Path, output_dir: Path, requirements_dir: Path, role: str, test_files: set[str], model: str | None, instructions: str, *, requirement_nodes: dict[str, dict[str, object]] | None = None):
+    def __init__(self, workspace: Path, output_dir: Path, requirements_dir: Path, role: str, test_files: set[str], model: str | None, instructions: str):
         self.workspace = workspace
         self.output_dir = output_dir
         self.requirements_dir = requirements_dir
@@ -378,8 +401,7 @@ class IsolatedAgent:
                 raise RuntimeError(f"Unsafe dependency sandbox root contains authoritative files: {root}")
         try:
             self._request({"action": "start", "workspace": str(workspace), "dependency_roots": dependency_roots,
-                           "model": model, "instructions": instructions, "role": role,
-                           "requirement_nodes": requirement_nodes if role == "test-review" else None})
+                           "model": model, "instructions": instructions, "role": role})
         except Exception:
             self.close()
             raise
