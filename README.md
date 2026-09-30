@@ -30,8 +30,11 @@ Before the first remaining leaf, a separate design agent receives a byte-for-byt
 complete `requirements.yaml` in its private workspace and reads it with file tools; the YAML is
 not embedded in its initial prompt. It also inspects the existing starter application and its
 general-purpose `ARCHITECTURE.md`. It may write only `docs/architecture.md`, a concise technical
-route and cross-feature contract. The runner validates and checkpoints that document before
-starting leaf agents. A resumed run reuses an existing design document or creates one if missing.
+route and cross-feature contract. A separate design-review agent then reads the complete YAML
+and draft with file tools, checks concrete design claims against requirement exceptions, and may
+correct only that document. The runner requires an explicit review verdict, validates the final
+document, and checkpoints it before starting leaf agents. A resumed run reuses an existing design
+document or creates and reviews one if missing.
 The document is read-only to later agents and remains visible in test snapshots, including older
 snapshot revisions that predate its commit. Requirement YAML takes precedence over design choices;
 test agents may use the design to understand structure, never as an acceptance oracle.

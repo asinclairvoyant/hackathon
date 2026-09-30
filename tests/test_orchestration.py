@@ -73,35 +73,49 @@ class DesignPhaseTests(unittest.TestCase):
             ):
                 subprocess.run(command, cwd=output, check=True)
 
+            events = []
+
             class DesignAgent:
                 def __init__(self, workspace, output_dir, requirements_dir, role,
                              allowed_files, model, instructions):
                     self.workspace, self.output_dir = workspace, output_dir
+                    self.role = role
                     self.process = SimpleNamespace(poll=lambda: None)
                     self.assertEqual = unittest.TestCase().assertEqual
-                    self.assertEqual(role, "design")
+                    self.assertIn = unittest.TestCase().assertIn
+                    self.assertIn(role, {"design", "design-review"})
                     self.assertEqual(allowed_files, {main.DESIGN_DOCUMENT})
                     self.assertEqual((workspace / "README.md").read_text(), "starter application")
                     self.assertEqual(
                         (workspace / "requirements.yaml").read_bytes(),
                         (requirements_dir / "requirements.yaml").read_bytes(),
                     )
+                    events.append(("start", role))
 
                 def run(self, prompt, *, sync=True):
                     self.assertEqual(sync, False)
                     assert "./requirements.yaml" in prompt
                     assert "full design input" not in prompt
                     target = self.workspace / main.DESIGN_DOCUMENT
-                    target.parent.mkdir(parents=True)
-                    target.write_text(
-                        "# Architecture\n\nUse one authoritative state and atomic mutation boundary. "
-                        "Keep rendering and storage separate. Preserve behavior across reloads.\n"
-                    )
-                    return SimpleNamespace(error=None)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if self.role == "design":
+                        target.write_text(
+                            "# Architecture\n\nUse one authoritative state and atomic mutation boundary. "
+                            "Every branch action creates a new commit. Preserve behavior across reloads.\n"
+                        )
+                        return SimpleNamespace(error=None)
+                    self.assertIn("Every branch action", target.read_text())
+                    target.write_text(target.read_text().replace(
+                        "Every branch action creates a new commit.",
+                        "Creating a branch points to an existing commit.",
+                    ))
+                    return SimpleNamespace(error=None, final_response=(
+                        "Corrected the branch rule against REQ-1.\nDESIGN_REVIEW: REVISED"
+                    ))
 
                 def sync_changes(self):
                     target = self.output_dir / main.DESIGN_DOCUMENT
-                    target.parent.mkdir(parents=True)
+                    target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes((self.workspace / main.DESIGN_DOCUMENT).read_bytes())
 
                 def close(self):
@@ -115,7 +129,75 @@ class DesignPhaseTests(unittest.TestCase):
                 cwd=output, check=True, capture_output=True, text=True,
             ).stdout.strip()
             self.assertEqual(committed, main.DESIGN_DOCUMENT)
+            self.assertEqual(events, [("start", "design"), ("start", "design-review")])
+            self.assertIn("Creating a branch points to an existing commit.",
+                          (output / main.DESIGN_DOCUMENT).read_text())
+            self.assertNotIn("Every branch action", (output / main.DESIGN_DOCUMENT).read_text())
+            message = subprocess.run(
+                ["git", "log", "-1", "--format=%s"], cwd=output,
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+            self.assertEqual(message, "design: establish reviewed global architecture")
             self.assertFalse((output / "requirements.yaml").exists())
+
+    def test_design_review_requires_consistent_explicit_verdict(self):
+        self.assertEqual(main._validate_design_review_response(
+            "Checked constraints.\nDESIGN_REVIEW: PASS", changed=False,
+        ), "PASS")
+        self.assertEqual(main._validate_design_review_response(
+            "Fixed a contradiction.\nDESIGN_REVIEW: REVISED", changed=True,
+        ), "REVISED")
+        with self.assertRaisesRegex(RuntimeError, "must end"):
+            main._validate_design_review_response("Looks good", changed=False)
+        with self.assertRaisesRegex(RuntimeError, "disagrees"):
+            main._validate_design_review_response("DESIGN_REVIEW: PASS", changed=True)
+
+    def test_failed_review_prevents_design_checkpoint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output, requirements = root / "output", root / "requirements"
+            output.mkdir()
+            requirements.mkdir()
+            (requirements / "requirements.yaml").write_text("id: ROOT\n")
+            (output / "README.md").write_text("starter")
+            for command in (
+                ["git", "init", "-q"],
+                ["git", "config", "user.name", "Test"],
+                ["git", "config", "user.email", "test@localhost"],
+                ["git", "add", "README.md"],
+                ["git", "commit", "-qm", "baseline"],
+            ):
+                subprocess.run(command, cwd=output, check=True)
+
+            class DesignAgent:
+                def __init__(self, workspace, output_dir, *args):
+                    self.workspace, self.output_dir = workspace, output_dir
+                    self.process = SimpleNamespace(poll=lambda: None)
+
+                def run(self, prompt, *, sync=True):
+                    target = self.workspace / main.DESIGN_DOCUMENT
+                    target.parent.mkdir(parents=True)
+                    target.write_text("# Architecture\n" + "A valid design sentence. " * 8)
+                    return SimpleNamespace(error=None)
+
+                def sync_changes(self):
+                    target = self.output_dir / main.DESIGN_DOCUMENT
+                    target.parent.mkdir(parents=True)
+                    target.write_bytes((self.workspace / main.DESIGN_DOCUMENT).read_bytes())
+
+                def close(self):
+                    pass
+
+            with patch.object(main, "IsolatedAgent", DesignAgent), \
+                 patch.object(main, "_run_design_review_phase", side_effect=RuntimeError("review failed")):
+                with self.assertRaisesRegex(RuntimeError, "review failed"):
+                    main._run_design_phase(requirements, output, "test-model")
+            message = subprocess.run(
+                ["git", "log", "-1", "--format=%s"], cwd=output,
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+            self.assertEqual(message, "baseline")
+            self.assertTrue((output / main.DESIGN_DOCUMENT).is_file())
 
     def test_design_document_validation_rejects_missing_or_long_output(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -146,6 +228,9 @@ class DesignPhaseTests(unittest.TestCase):
         agent.role = "implement"
         with self.assertRaisesRegex(RuntimeError, "read-only"):
             agent._changed_files({**agent.baseline, main.DESIGN_DOCUMENT: "revised"})
+        agent.role = "design-review"
+        with self.assertRaisesRegex(RuntimeError, "outside its leaf scope"):
+            agent._changed_files({**agent.baseline, "README.md": "revised"})
 
 
 class DependencySetupTests(unittest.TestCase):
@@ -793,6 +878,7 @@ class KernelIsolationTests(unittest.TestCase):
     def test_dependency_startup_check_reads_link_targets_and_fails_closed(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            self.assertEqual(verify_linked_dependencies(root / "workspace", "design-review"), [])
             package = root / "shared/playwright-test"
             package.mkdir(parents=True)
             (package / "cli.js").write_text("// probe")

@@ -411,6 +411,57 @@ def _validate_design_document(workspace: Path) -> str:
     return content
 
 
+def _design_review_developer_instructions() -> str:
+    return textwrap.dedent(
+        f"""
+        You are an independent design-review agent. The design agent has drafted
+        {DESIGN_DOCUMENT}; do not assume it is correct. A byte-for-byte copy of the complete
+        original requirements.yaml is at ./requirements.yaml in this private workspace.
+        Read it with your file tools, not from an initial prompt dump. Compare the design's
+        concrete technical claims and cross-feature invariants against the relevant requirement
+        nodes, including exceptions and negative constraints. Pay special attention to universal
+        words such as every, only, always, and never. Also inspect the existing starter guidance
+        where the design claims to reuse an interface or helper.
+
+        This is an architecture consistency review, not a demand to reproduce every scenario in
+        a short design. Internal implementation choices are allowed when they do not impose new
+        user-facing behavior. If a claim contradicts requirements, invents a required behavior,
+        or omits a critical cross-feature constraint, correct the document yourself. Keep it brief
+        and under 6,000 characters. The YAML is authoritative. Your only permitted file change is
+        {DESIGN_DOCUMENT}; do not change the YAML, application code, tests, template guidance,
+        configuration, or dependencies. Do not create a commit; the runner validates and commits
+        the reviewed document. If the design is sound, leave it unchanged.
+
+        In your final response, briefly list checked areas and any correction with requirement IDs.
+        The final line must be exactly DESIGN_REVIEW: PASS if you made no change, or
+        DESIGN_REVIEW: REVISED if you corrected the document. Do not claim PASS or REVISED until
+        you have actually compared the document with the requirement files.
+        """
+    ).strip()
+
+
+def _design_review_prompt() -> str:
+    return textwrap.dedent(
+        f"""
+        Independently audit {DESIGN_DOCUMENT} against ./requirements.yaml and the starter's
+        README.md, ARCHITECTURE.md, and AGENTS.md. Read the files with your own tools. Check
+        every concrete assertion in the design, focusing on whether its generalizations have
+        requirement exceptions. Correct any contradiction in {DESIGN_DOCUMENT} before reporting
+        DESIGN_REVIEW: REVISED; otherwise report DESIGN_REVIEW: PASS. No other files may change.
+        """
+    ).strip()
+
+
+def _validate_design_review_response(response: str | None, *, changed: bool) -> str:
+    match = re.search(r"(?:^|\n)DESIGN_REVIEW: (PASS|REVISED)\s*$", response or "")
+    if match is None:
+        raise RuntimeError("Design reviewer must end with DESIGN_REVIEW: PASS or DESIGN_REVIEW: REVISED")
+    verdict = match.group(1)
+    if (verdict == "REVISED") != changed:
+        raise RuntimeError(f"Design review verdict {verdict} disagrees with document changes")
+    return verdict
+
+
 def _test_developer_instructions(skills_dir: Path, *, implementation_snapshot: bool = False) -> str:
     snapshot_description = (
         "The directory .runtime/template is a read-only application snapshot through the leaf "
@@ -1098,6 +1149,63 @@ def _head(output_dir: Path, skills_dir: Path) -> str | None:
     return str(value).strip() if value else None
 
 
+def _run_design_review_phase(requirements_dir: Path, output_dir: Path, model: str | None) -> str:
+    _set_failure_context(stage="design_review_workspace", phase="design-review")
+    workspace = prepare_agent_workspace(
+        output_dir, requirements_dir, "design-review", {DESIGN_DOCUMENT},
+    )
+    source_yaml = requirements_dir / "requirements.yaml"
+    if not source_yaml.is_file():
+        raise FileNotFoundError(f"requirements.yaml not found: {source_yaml}")
+    shutil.copy2(source_yaml, workspace / "requirements.yaml")
+    _validate_design_document(workspace)
+    initial_document = (workspace / DESIGN_DOCUMENT).read_bytes()
+    reviewer = None
+    try:
+        _set_failure_context(stage="design_review_session_start", phase="design-review")
+        reviewer = IsolatedAgent(
+            workspace, output_dir, requirements_dir, "design-review", {DESIGN_DOCUMENT},
+            model, _design_review_developer_instructions(),
+        )
+        prompt = _design_review_prompt()
+        for turn in (1, 2):
+            _set_failure_context(stage="design_review_run", phase="design-review")
+            try:
+                result = reviewer.run(prompt, sync=False)
+                if getattr(result, "error", None) is not None:
+                    raise RuntimeError(f"Design reviewer failed: {result.error}")
+                _set_failure_context(stage="design_review_validation", phase="design-review")
+                content = _validate_design_document(workspace)
+                verdict = _validate_design_review_response(
+                    getattr(result, "final_response", None),
+                    changed=(workspace / DESIGN_DOCUMENT).read_bytes() != initial_document,
+                )
+                reviewer.sync_changes()
+                print(
+                    f"[codex][design-review] verdict={verdict} "
+                    f"report={str(result.final_response).strip()}", flush=True,
+                )
+                return content
+            except Exception as error:
+                if turn == 2 or reviewer.process.poll() is not None:
+                    raise
+                print(
+                    f"[codex][design-review-repair] first_error={type(error).__name__}: {error}",
+                    file=sys.stderr, flush=True,
+                )
+                reviewer.retry_unpromoted_design_turn()
+                prompt = (
+                    f"Correct your design review output. The previous turn failed validation: "
+                    f"{type(error).__name__}: {error}. Recheck {DESIGN_DOCUMENT} against "
+                    "./requirements.yaml, leave only the design document changed if correction "
+                    "is needed, and end with the required DESIGN_REVIEW verdict line."
+                )
+        raise RuntimeError("Design review did not return a verdict")
+    finally:
+        if reviewer is not None:
+            reviewer.close()
+
+
 def _run_design_phase(requirements_dir: Path, output_dir: Path, model: str | None) -> None:
     _set_failure_context(stage="design_workspace", phase="design")
     workspace = prepare_agent_workspace(
@@ -1138,6 +1246,7 @@ def _run_design_phase(requirements_dir: Path, output_dir: Path, model: str | Non
                     f"{type(error).__name__}: {error}. Leave only {DESIGN_DOCUMENT} changed; "
                     "keep it concise, avoid scenario/test expectations, and do not commit."
                 )
+        content = _run_design_review_phase(requirements_dir, output_dir, model)
         _set_failure_context(stage="design_checkpoint", phase="design")
         staged = subprocess.run(
             ["git", "add", "--", DESIGN_DOCUMENT],
@@ -1153,7 +1262,7 @@ def _run_design_phase(requirements_dir: Path, output_dir: Path, model: str | Non
             raise RuntimeError(f"Design checkpoint diff failed: {changed.stderr.strip()}")
         if changed.returncode == 1:
             committed = subprocess.run(
-                ["git", "commit", "--only", "-m", "design: establish global architecture", "--", DESIGN_DOCUMENT],
+                ["git", "commit", "--only", "-m", "design: establish reviewed global architecture", "--", DESIGN_DOCUMENT],
                 cwd=output_dir, capture_output=True, text=True,
             )
             if committed.returncode != 0:
