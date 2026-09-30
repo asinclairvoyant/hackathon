@@ -24,6 +24,35 @@ def leaf(node_id: str, dependencies: list[str] | None = None, index: int = 1, to
     return main.RequirementModule(index, total, node_id, node_id, node)
 
 
+class TemplateCopyTests(unittest.TestCase):
+    def test_bundled_template_overlays_existing_application(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / 'template'
+            output = root / 'output'
+            for base in (template, output):
+                (base / 'frontend').mkdir(parents=True)
+                (base / 'backend').mkdir()
+            (template / 'frontend/package.json').write_text('bundled frontend')
+            (template / 'backend/package.json').write_text('bundled backend')
+            (template / 'ARCHITECTURE.md').write_text('generic architecture')
+            (template / 'AGENTS.md').write_text('generic agent guidance')
+            (template / 'template.yaml').write_text('metadata')
+            (output / 'frontend/package.json').write_text('platform frontend')
+            (output / 'backend/package.json').write_text('platform backend')
+            (output / 'deploy.sh').write_text('platform deploy')
+            (output / 'backend/keep.js').write_text('keep')
+
+            main.copy_template_contents(template, output)
+
+            self.assertEqual((output / 'frontend/package.json').read_text(), 'bundled frontend')
+            self.assertEqual((output / 'backend/package.json').read_text(), 'bundled backend')
+            self.assertEqual((output / 'ARCHITECTURE.md').read_text(), 'generic architecture')
+            self.assertEqual((output / 'AGENTS.md').read_text(), 'generic agent guidance')
+            self.assertEqual((output / 'backend/keep.js').read_text(), 'keep')
+            self.assertFalse((output / 'template.yaml').exists())
+
+
 class DependencySetupTests(unittest.TestCase):
     def setup_project(self, directory):
         root = Path(directory)
@@ -159,6 +188,7 @@ class RequirementContextTests(unittest.TestCase):
             self.assertIn("backend/test-e2e/**/*.spec.js", prompt)
             self.assertIn("request_test_review", prompt)
         self.assertIn("four counted turns", prompts[-1])
+        self.assertIn("read README.md, ARCHITECTURE.md, and AGENTS.md", prompts[1])
         self.assertIn("request review on any implementation turn", prompts[-1])
         self.assertIn("review findings", prompts[-1])
         test_prompt = main._test_prompt(current, Path("/requirements"), [], Path("/skills"), "handoff", specs)

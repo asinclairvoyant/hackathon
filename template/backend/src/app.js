@@ -3,6 +3,7 @@ const cors = require('cors');
 const bodyParser = require('body-parser');
 const fs = require('fs');
 const path = require('path');
+const { errorHandler } = require('./platform/http');
 const app = express();
 
 // route modules imports
@@ -11,15 +12,18 @@ const app = express();
 app.use(cors());
 app.use(bodyParser.json());
 
-// initialize database
+// Initialize and seed before the HTTP server accepts requests.
 const { initializeDatabase } = require('./database/init_db');
-initializeDatabase().catch((error) => {
-  console.error('Database initialization failed:', error);
-});
+const seedDatabase = require('./database/seed_db');
+app.ready = initializeDatabase().then(() => seedDatabase());
 
 // register routes
 app.get('/api/health', (req, res) => {
   res.json({ code: 200, message: 'Backend Ready' });
+});
+
+app.use('/api', (req, res) => {
+  res.status(404).json({ code: 404, message: 'Not found' });
 });
 
 const frontendDistPath = path.resolve(__dirname, '../../frontend/dist');
@@ -83,5 +87,7 @@ if (fs.existsSync(frontendDistPath)) {
 </html>`);
   });
 }
+
+app.use(errorHandler);
 
 module.exports = app;

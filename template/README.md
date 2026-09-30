@@ -2,12 +2,56 @@
 
 This template is a single-port web application. The frontend is built with Vite and React, and the backend is an Express server that serves both `/api/*` routes and the compiled frontend from `frontend/dist`.
 
+See `ARCHITECTURE.md` for the task-neutral module boundaries and implementation workflow.
+
 ## Project Layout
 
 - `frontend/`: React, Vite, Tailwind, Vitest, and frontend tests.
 - `backend/`: Express, SQLite runtime helpers, backend Vitest tests, and Playwright E2E tests.
 - `backend/src/app.js`: Express app, `/api/health`, static frontend hosting, and SPA fallback.
 - `backend/src/index.js`: Backend process entrypoint.
+- `backend/src/platform/`: task-neutral HTTP, validation, authorization, and pagination helpers.
+- `backend/src/database/migrations/`: ordered, transactional schema migrations.
+- `frontend/src/ui/`: accessible, task-neutral interface primitives.
+- `frontend/src/hooks/`: reusable client state helpers.
+
+## Architecture for new requirements
+
+Read only the requirement material provided for the current task. First identify its
+observable states, user operations, data that must persist, and permission decisions.
+Implement one coherent feature at a time. Keep route handlers as adapters that parse
+requests and call feature services; put data rules and multi-record changes in those
+services. Use database transactions for changes that must succeed or fail together.
+Represent each persisted fact in one authoritative place so related pages and
+operations cannot disagree after a reload.
+
+When authorization is needed, express it as a decision about an actor, action,
+and resource. Define the decision rules from the current requirement. Validate
+untrusted input at the server boundary and collect field-level errors when the
+required interaction calls for them. Use the same service
+rules for every route that reaches the same operation.
+
+Build pages from the provided UI primitives when useful. Keep their labels, state,
+navigation, and data loading in the feature itself. Accessible names and visible
+results must come from the requirement, not from the scaffold. Add a new shared
+component after a second real use demonstrates that its behavior is generic.
+
+Reusable modules already available:
+
+- `backend/src/platform/http.js`: HTTP errors and a JSON error handler.
+- `backend/src/platform/validation.js`: normalization and accumulated field errors.
+- `backend/src/platform/authorization.js`: explicit actor/action/resource checks.
+- `backend/src/platform/cookies.js`: generic HTTP cookie encoding and reading.
+- `backend/src/platform/pagination.js`: bounded list parameters.
+- `backend/src/database/migrations/`: a transaction-safe migration runner. Add a
+  migration only after a requirement defines the needed data; never edit an
+  already-applied migration.
+- `frontend/src/ui/`: buttons, fields, dialogs, tabs, list states, and navigation.
+- `frontend/src/hooks/useAsyncResource.ts`: loading, error, and refresh state;
+  pass a changed `key` when the requested resource changes.
+
+These are mechanisms, not a product model. There are no predeclared business tables,
+routes, pages, roles, sample records, or feature-specific fixtures in this template.
 
 ## Prerequisites
 
