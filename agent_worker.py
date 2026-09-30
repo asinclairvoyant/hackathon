@@ -10,7 +10,7 @@ from pathlib import Path
 from openai_codex import CodexConfig, Thread
 from openai_codex.client import CodexClient
 from agent_isolation import enforce_landlock, verify_linked_dependencies
-from agent_review import REQUIREMENT_TOOL, REVIEW_TOOL, TestReviewControl, run_reviewable_turn
+from agent_review import REVIEW_TOOL, TestReviewControl, run_reviewable_turn
 from agent_transport import run_with_transport_recovery
 from main import _codex_config
 
@@ -42,7 +42,7 @@ def worker() -> None:
     verified_dependencies = verify_linked_dependencies(workspace, request["role"])
     print(f"[codex][dependency-access] role={request['role']} "
           f"verified_links={json.dumps(verified_dependencies, sort_keys=True)}", file=sys.stderr, flush=True)
-    control = TestReviewControl(request["role"], request.get("requirement_nodes"))
+    control = TestReviewControl(request["role"])
     with CodexClient(config=_codex_config(CodexConfig), approval_handler=control) as codex:
         codex.initialize()
         key = os.environ.get("OPENAI_API_KEY", "").strip()
@@ -52,8 +52,6 @@ def worker() -> None:
                   "model": request["model"], "developerInstructions": request["instructions"]}
         if request["role"] == "implement":
             params["dynamicTools"] = [REVIEW_TOOL]
-        elif request["role"] == "test-review":
-            params["dynamicTools"] = [REQUIREMENT_TOOL]
         started = codex.thread_start(params)
         thread = Thread(codex, started.thread.id)
         control.thread_id = thread.id

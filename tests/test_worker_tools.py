@@ -34,7 +34,7 @@ class NativeToolIntegrationTests(unittest.TestCase):
                 if is_tool:
                     item = {"type": "function_call", "id": f"fc_review_{number}", "call_id": f"call_review_{number}",
                             "name": "request_test_review", "arguments": json.dumps({
-                                "reason": "Test URL contradicts frozen runtime", "evidence": ["5173 vs 3000"]}),
+                                "reason": "node=REQ-1 scenario=REQ-1-SCN-1: Test URL contradicts frozen runtime", "evidence": ["5173 vs 3000"]}),
                             "status": "completed"}
                 else:
                     item = {"type": "message", "id": "msg_done", "role": "assistant", "status": "completed",
@@ -86,7 +86,7 @@ class NativeToolIntegrationTests(unittest.TestCase):
                             if not future.done():
                                 agent.abort()
                     self.assertIsNone(result.error)
-                    self.assertEqual(result.test_review_request["reason"], "Test URL contradicts frozen runtime")
+                    self.assertEqual(result.test_review_request["reason"], "node=REQ-1 scenario=REQ-1-SCN-1: Test URL contradicts frozen runtime")
                     self.assertIn("request_test_review", json.dumps(requests[0]["tools"]))
                     # A later implementation turn on the same SDK thread may request review again.
                     mode["emit_tool"] = True
@@ -99,7 +99,7 @@ class NativeToolIntegrationTests(unittest.TestCase):
                                 agent.abort()
                     self.assertIsNone(final_result.error)
                     self.assertEqual(final_result.test_review_request["reason"],
-                                     "Test URL contradicts frozen runtime")
+                                     "node=REQ-1 scenario=REQ-1-SCN-1: Test URL contradicts frozen runtime")
                 finally:
                     agent.close()
         finally:

@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from agent_review import REQUIREMENT_TOOL_NAME, REVIEW_TOOL_NAME, TestReviewControl, run_reviewable_turn
+from agent_review import REVIEW_TOOL_NAME, TestReviewControl, run_reviewable_turn
 from agent_transport import run_with_transport_recovery
 
 
@@ -18,7 +18,7 @@ class ReviewToolTests(unittest.TestCase):
 
     def call(self, control, **kwargs):
         params = {"tool": REVIEW_TOOL_NAME, "threadId": "thread", "turnId": "turn",
-                  "arguments": {"reason": "Absolute URL contradicts the config", "evidence": ["5173 vs 3000"]}}
+                  "arguments": {"reason": "node=REQ-1 scenario=REQ-1-SCN-1: Absolute URL contradicts the config", "evidence": ["5173 vs 3000"]}}
         params.update(kwargs)
         return control("item/tool/call", params)
 
@@ -41,6 +41,7 @@ class ReviewToolTests(unittest.TestCase):
             self.assertFalse(self.call(self.control(role))["success"])
         for override in ({"threadId": "other"}, {"tool": "other"}, {"turnId": ""},
                          {"arguments": {"reason": "", "evidence": []}},
+                         {"arguments": {"reason": "reason", "evidence": []}},
                          {"arguments": {"reason": "reason", "evidence": "not a list"}},
                          {"arguments": {"reason": "reason", "evidence": [], "extra": True}}):
             control = self.control()
@@ -57,33 +58,11 @@ class ReviewToolTests(unittest.TestCase):
         self.assertEqual(control("item/fileChange/requestApproval", {}), {"decision": "decline"})
         self.assertEqual(control("item/commandExecution/requestApproval", {}), {"decision": "decline"})
 
-    def test_reviewer_can_list_and_read_only_authorized_nodes(self):
-        nodes = {
-            "OLD": {"name": "Old leaf", "yaml": "id: OLD\nscenarios: [old]", "test_files": ["old.spec.js"],
-                    "seed_files": ["old.seed.json"]},
-            "CURRENT": {"name": "Current leaf", "yaml": "id: CURRENT", "test_files": ["current.spec.js"]},
-        }
-        control = TestReviewControl("test-review", nodes)
+    def test_reviewer_has_no_native_requirement_reader(self):
+        control = TestReviewControl("test-review")
         control.thread_id = "thread"
         control.begin_turn(False)
-
-        def read(arguments, *, thread_id="thread"):
-            return control("item/tool/call", {"tool": REQUIREMENT_TOOL_NAME,
-                "threadId": thread_id, "arguments": arguments})
-
-        listing = read({})
-        self.assertTrue(listing["success"])
-        self.assertNotIn("scenarios", str(listing))
-        self.assertIn("old.seed.json", str(listing))
-        old = read({"node_id": "OLD"})
-        self.assertTrue(old["success"])
-        self.assertIn("scenarios", str(old))
-        self.assertIn("old.seed.json", str(old))
-        self.assertFalse(read({"node_id": "FUTURE"})["success"])
-        self.assertFalse(read({"node_id": "OLD"}, thread_id="wrong")["success"])
-        self.assertFalse(read({"node_id": "OLD", "extra": True})["success"])
-        other_role = self.control("implement")
-        self.assertFalse(other_role("item/tool/call", {"tool": REQUIREMENT_TOOL_NAME,
+        self.assertFalse(control("item/tool/call", {"tool": "read_requirement_node",
             "threadId": "thread", "arguments": {"node_id": "OLD"}})["success"])
 
     def test_tool_handoff_interrupts_turn_without_transport_recovery(self):

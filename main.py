@@ -56,6 +56,9 @@ def _implementation_test_policy() -> str:
         "Use backend/playwright.config.js's baseURL and server settings as the runtime contract. "
         "Do not change test configuration or application ports just to accommodate a test's "
         "invented absolute URL. Fix product behavior, or request review of a concrete test defect.\n"
+        "Every request_test_review reason must identify each disputed test with its requirement "
+        "node ID and scenario ID, using 'node=<ID> scenario=<ID>' even for this leaf. "
+        "Inspect the scenario-to-test mapping first if an ID is unclear.\n"
         + review
     )
 
@@ -534,11 +537,11 @@ def _test_review_developer_instructions(skills_dir: Path) -> str:
         {_shared_developer_instructions(skills_dir)}
 
         For this review only, the shared one-leaf work limit is extended to the exact
-        current and previously completed leaf test and seed files returned by read_requirement_node.
+        current and previously completed leaf test and seed files present in this workspace.
         The shared note about requirement YAML appearing in the initial prompt does not apply:
-        use that tool to read only the nodes needed for this review.
+        inspect selected YAML files under review-requirements/ with normal Codex tools.
         You may edit only the exact current-leaf or previously completed leaf `.spec.js` and
-        `.seed.json` paths returned by that tool, and only
+        `.seed.json` paths present in the workspace, and only
         when you can explain a concrete contradiction in the test's setup, operation, or expected
         result. Do not edit product code, package manifests, lockfiles, Playwright configuration,
         database helpers, tests for future leaves, skills, or traceability. Do not install packages,
@@ -582,22 +585,25 @@ def _requirements_yaml(
     return context_yaml, current_yaml
 
 
-def _review_requirement_nodes(
+def _review_requirement_files(
     module: RequirementModule,
     completed_modules: list[RequirementModule],
-) -> dict[str, dict[str, Any]]:
+) -> dict[str, str]:
     return {
-        item.node_id: {
-            "name": item.name,
-            "yaml": yaml.safe_dump(_requirement_record(item), allow_unicode=True, sort_keys=False).strip(),
-            "test_files": [spec.test_file for spec in _scenario_test_specs(item)],
-            "seed_files": [spec.seed_file for spec in _scenario_test_specs(item)],
-            "scenario_tests": [
-                {"scenario_id": spec.scenario_id, "scenario_name": spec.scenario_name,
-                 "test_file": spec.test_file, "seed_file": spec.seed_file}
-                for spec in _scenario_test_specs(item)
-            ],
-        }
+        f"review-requirements/{item.index:04d}_{_safe_identifier(item.node_id)}.yaml":
+            yaml.safe_dump(
+                {
+                    **_requirement_record(item),
+                    "ancestor_path": list(item.ancestor_path),
+                    "scenario_tests": [
+                        {"scenario_id": spec.scenario_id, "scenario_name": spec.scenario_name,
+                         "test_file": spec.test_file, "seed_file": spec.seed_file}
+                        for spec in _scenario_test_specs(item)
+                    ],
+                },
+                allow_unicode=True,
+                sort_keys=False,
+            )
         for item in [*completed_modules, module]
     }
 
@@ -880,10 +886,11 @@ def _test_review_prompt(
         Workflow: start with the reports and any implementation-agent reason. Decide which node
         and test or optional seed file could explain each failure. Use normal read-only tool calls to inspect only
         the relevant test code, fixtures, and product behavior in this isolated workspace. Use
-        read_requirement_node(node_id) to fetch authoritative YAML for each selected node; call
-        read_requirement_node without node_id only if you need the authorized node/test-file index.
-        The tool permits the current node and completed earlier nodes, never future nodes. Raw
-        requirements.yaml is not accessible through shell tools. Do not assume the test is wrong
+        normal file tools to select relevant YAML under review-requirements/. Each file contains
+        the full requirement for one current or completed leaf, including its scenarios and
+        children, plus scenario-to-test mapping. Future leaves and the original requirements.yaml
+        are unavailable. Do not read every YAML or test file by default; select files implicated
+        by the report and evidence. Do not assume the test is wrong
         merely because it fails or because the implementation agent says so. Compare each suspect
         assertion and seed data with its node's GIVEN -> WHEN -> THEN. Running tests is not
         recommended unless the reports and inspected evidence are insufficient; if needed, treat
@@ -2811,12 +2818,14 @@ def implement_modules(
                     for path in _scenario_artifact_paths(_scenario_test_specs(item))
                 }
                 review_before = _workspace_hashes(output_dir)
-                review_workspace = prepare_agent_workspace(output_dir, requirements_dir, "test-review", review_allowed_files)
+                review_workspace = prepare_agent_workspace(
+                    output_dir, requirements_dir, "test-review", review_allowed_files,
+                    review_yaml_files=_review_requirement_files(module, completed_modules),
+                )
                 review_skills = review_workspace / ".codex" / "skills"
                 review_thread = IsolatedAgent(
                     review_workspace, output_dir, requirements_dir, "test-review", review_allowed_files,
                     model, _test_review_developer_instructions(review_skills),
-                    requirement_nodes=_review_requirement_nodes(module, completed_modules),
                 )
                 agents.callback(review_thread.close)
                 _set_failure_context(

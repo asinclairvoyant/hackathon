@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import ExitStack
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -566,13 +567,52 @@ class RegressionGateTests(unittest.TestCase):
 
 
 class TestReviewScopeTests(unittest.TestCase):
+    def test_reviewer_workspace_contains_only_past_and_current_yaml_tests_and_seeds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output, requirements = root / "output", root / "requirements"
+            output.mkdir()
+            requirements.mkdir()
+            (requirements / "requirements.yaml").write_text("SECRET_FUTURE_TREE")
+            (output / "backend/src").mkdir(parents=True)
+            (output / "backend/src/app.js").write_text("implementation")
+            previous, current, future = leaf("PREVIOUS"), leaf("CURRENT", index=2), leaf("FUTURE", index=3)
+            for item in (previous, current, future):
+                spec = main._scenario_test_specs(item)[0]
+                for relative in (spec.test_file, spec.seed_file):
+                    path = output / relative
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(item.node_id)
+            for args in (("init", "-q"), ("config", "user.name", "Test"),
+                         ("config", "user.email", "test@localhost"), ("add", "-A"),
+                         ("commit", "-qm", "baseline")):
+                subprocess.run(["git", *args], cwd=output, check=True)
+            allowed = {
+                path for item in (previous, current)
+                for spec in main._scenario_test_specs(item)
+                for path in (spec.test_file, spec.seed_file)
+            }
+            workspace = prepare_agent_workspace(
+                output, requirements, "test-review", allowed,
+                review_yaml_files=main._review_requirement_files(current, [previous]),
+            )
+            self.assertEqual((workspace / "backend/src/app.js").read_text(), "implementation")
+            future_spec = main._scenario_test_specs(future)[0]
+            self.assertFalse((workspace / future_spec.test_file).exists())
+            self.assertFalse((workspace / future_spec.seed_file).exists())
+            self.assertFalse((workspace / "requirements/requirements.yaml").exists())
+            projected = list((workspace / "review-requirements").glob("*.yaml"))
+            self.assertEqual(len(projected), 2)
+            self.assertIn("scenarios:", projected[0].read_text())
+            self.assertNotIn("FUTURE", "".join(path.read_text() for path in projected))
+
     def test_prompt_contains_failure_but_no_previous_leaf_context(self):
         previous = leaf("PREVIOUS")
         current = leaf("CURRENT", index=2, total=5)
         previous.subtree["scenarios"][0]["steps"][0]["content"] = "previous leaf assertion"
         prompt = main._test_review_prompt(current, ["failure and implementation evidence"])
         self.assertIn("failure and implementation evidence", prompt)
-        self.assertIn("read_requirement_node", prompt)
+        self.assertIn("review-requirements/", prompt)
         self.assertIn("Running tests is not", prompt)
         self.assertIn("recommended unless the reports and inspected evidence are insufficient", prompt)
         self.assertNotIn("PREVIOUS", prompt)
@@ -589,16 +629,19 @@ class TestReviewScopeTests(unittest.TestCase):
         self.assertIn("bad selector", prompt)
         self.assertNotIn("Attempt 1", prompt)
 
-    def test_requirement_reader_payload_excludes_future_leaf(self):
+    def test_requirement_projection_excludes_future_leaf_but_preserves_scenarios(self):
         previous = leaf("PREVIOUS")
         current = leaf("CURRENT", index=2, total=3)
         future = leaf("FUTURE", index=3, total=3)
-        nodes = main._review_requirement_nodes(current, [previous])
-        self.assertEqual(set(nodes), {"PREVIOUS", "CURRENT"})
-        self.assertIn("description PREVIOUS", nodes["PREVIOUS"]["yaml"])
-        self.assertEqual(nodes["PREVIOUS"]["test_files"], [main._scenario_test_specs(previous)[0].test_file])
-        self.assertEqual(nodes["PREVIOUS"]["seed_files"], [main._scenario_test_specs(previous)[0].seed_file])
-        self.assertNotIn(future.node_id, str(nodes))
+        files = main._review_requirement_files(current, [previous])
+        self.assertEqual(len(files), 2)
+        self.assertTrue(all(path.startswith("review-requirements/") for path in files))
+        previous_yaml = next(content for content in files.values() if "id: PREVIOUS" in content)
+        self.assertIn("description PREVIOUS", previous_yaml)
+        self.assertIn("scenarios:", previous_yaml)
+        self.assertIn(main._scenario_test_specs(previous)[0].test_file, previous_yaml)
+        self.assertIn(main._scenario_test_specs(previous)[0].seed_file, previous_yaml)
+        self.assertNotIn(future.node_id, str(files))
 
     def test_scope_allows_prior_and_current_tests_but_not_future_tests(self):
         previous = main._scenario_test_specs(leaf("PREVIOUS"))[0].test_file
@@ -1589,6 +1632,15 @@ class PipelinedWorkflowTests(unittest.TestCase):
                                 if main._scenario_artifact_paths(main._scenario_test_specs(module)) == test_files)
                     events.append(("test_workspace", node,
                                    kwargs.get("initial_template"), kwargs.get("include_product_code")))
+                if role == "test-review":
+                    node = next(
+                        module.node_id for module in reversed(modules)
+                        if {spec.test_file for spec in main._scenario_test_specs(module)} <= test_files
+                    )
+                    projected = kwargs["review_yaml_files"]
+                    events.append(("review_nodes", node, {
+                        yaml.safe_load(content)["id"] for content in projected.values()
+                    }))
                 return workspace
 
             class Agent:
@@ -1598,8 +1650,6 @@ class PipelinedWorkflowTests(unittest.TestCase):
                         module.node_id for module in reversed(modules)
                         if {spec.test_file for spec in main._scenario_test_specs(module)} <= test_files
                     )
-                    if role == "test-review":
-                        events.append(("review_nodes", self.node, set(kwargs["requirement_nodes"])))
                     self.authorize_commit, self.commit_message = role == "test", None
                     self.attempts = 0
 
@@ -1702,16 +1752,28 @@ class PipelinedWorkflowTests(unittest.TestCase):
                     for path in output_dir.rglob("*.spec.js")
                 }
 
-            with patch.object(main, "_prepare_checkpoint_repo"), patch.object(main, "_ensure_dependencies", return_value=set()), patch.object(main, "_ensure_playwright_browser"), \
-                patch.object(main, "_run_design_phase"), \
-                patch.object(main, "freeze_initial_template", side_effect=freeze), \
-                patch.object(main, "_head", side_effect=lambda *args: head[0]), patch.object(main, "_git_handoff", side_effect=lambda *args: head[0]), \
-                patch.object(main, "prepare_agent_workspace", side_effect=prepare), patch.object(main, "IsolatedAgent", Agent), \
-                patch.object(main, "_validate_playwright_discovery"), patch.object(main, "_assert_test_phase_scope"), \
-                patch.object(main, "_run_checkpoint", side_effect=checkpoint), patch.object(main, "_workspace_hashes", side_effect=workspace_hashes), \
-                patch.object(main, "_working_product_changes", return_value={"app.js"}), patch.object(main, "_run_requirement_gates", side_effect=gates), \
-                patch.object(main, "_log_test_attempt_failure"), \
-                patch.object(main, "_log_failure") as failure_log, patch.object(main, "_emit_runtime_signal"):
+            with ExitStack() as stack:
+                for patcher in (
+                    patch.object(main, "_prepare_checkpoint_repo"),
+                    patch.object(main, "_ensure_dependencies", return_value=set()),
+                    patch.object(main, "_ensure_playwright_browser"),
+                    patch.object(main, "_run_design_phase"),
+                    patch.object(main, "freeze_initial_template", side_effect=freeze),
+                    patch.object(main, "_head", side_effect=lambda *args: head[0]),
+                    patch.object(main, "_git_handoff", side_effect=lambda *args: head[0]),
+                    patch.object(main, "prepare_agent_workspace", side_effect=prepare),
+                    patch.object(main, "IsolatedAgent", Agent),
+                    patch.object(main, "_validate_playwright_discovery"),
+                    patch.object(main, "_assert_test_phase_scope"),
+                    patch.object(main, "_run_checkpoint", side_effect=checkpoint),
+                    patch.object(main, "_workspace_hashes", side_effect=workspace_hashes),
+                    patch.object(main, "_working_product_changes", return_value={"app.js"}),
+                    patch.object(main, "_run_requirement_gates", side_effect=gates),
+                    patch.object(main, "_log_test_attempt_failure"),
+                    patch.object(main, "_emit_runtime_signal"),
+                ):
+                    stack.enter_context(patcher)
+                failure_log = stack.enter_context(patch.object(main, "_log_failure"))
                 error = None
                 try:
                     main.implement_modules(requirements, output, modules, output / "skills",
@@ -1805,8 +1867,8 @@ class PipelinedWorkflowTests(unittest.TestCase):
             request_review=True, request_review_on="B", review_changes_previous=True,
         )
         self.assertIsNone(error)
-        self.assertIn(("run", "test-review", "B", False), events)
         self.assertIn(("review_nodes", "B", {"A", "B"}), events)
+        self.assertIn(("run", "test-review", "B", False), events)
         review_prompt = next(event[2] for event in events if event[:2] == ("review_prompt", "B"))
         self.assertNotIn("description A", review_prompt)
         self.assertEqual(events.count(("gate_reviewed", "B", ["A"])), 1)
