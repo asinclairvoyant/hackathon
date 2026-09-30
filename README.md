@@ -1,7 +1,7 @@
 # ARC-Bench Agent Starter
 
-This reference agent initializes a starter application, then asks Codex to implement one leaf
-requirement at a time.
+This reference agent initializes a starter application, creates a brief global architecture
+document, then asks Codex to implement one leaf requirement at a time.
 
 ## What to Edit
 
@@ -23,7 +23,16 @@ if one is present. It discovers leaf nodes depth-first, then applies a stable to
 every leaf dependency runs first while source order breaks ties. Test and implementation prompts
 contain only the current leaf's complete YAML, ancestor metadata, and recursively collected
 prerequisite nodes. Ancestor and prerequisite records omit `scenarios` and `children`. Unrelated
-completed leaves are not included. At session start the runner captures the authoritative Git
+completed leaves are not included. Before the first remaining leaf, a separate design agent gets
+an exact copy of the complete `requirements.yaml` in its private workspace and reads it with
+file tools; the YAML contents are not embedded in its initial prompt. It also inspects the current
+starter application. It may write only `docs/architecture.md`, a short technical route and cross-feature
+contract. The runner validates and checkpoints that file before freezing the first test snapshot.
+If a resumed run already has the document, it is reused; otherwise the design phase runs once.
+The document is visible but read-only to every later test, implementation, and review agent.
+It is background context, not an acceptance oracle: tests must derive assertions and seeds from
+their authorized requirement scenarios, and requirement YAML takes precedence over design choices.
+At session start the runner captures the authoritative Git
 status and five most recent commits, and requires the model to inspect its local Git status/log.
 
 Every agent runs in a private workspace under an inherited Linux Landlock filesystem allowlist.
