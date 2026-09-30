@@ -2,6 +2,8 @@
 
 This template is a single-port web application. The frontend is built with Vite and React, and the backend is an Express server that serves both `/api/*` routes and the compiled frontend from `frontend/dist`.
 
+The [architecture guide](ARCHITECTURE.md) is general-purpose and not tailored to any particular task. Application-specific behavior must come from the supplied requirements.
+
 ## Project Layout
 
 - `frontend/`: React, Vite, Tailwind, Vitest, and frontend tests. `src/components/` contains reusable UI primitives; `src/features/` is reserved for application features.
