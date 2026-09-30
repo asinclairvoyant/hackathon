@@ -192,6 +192,10 @@ def freeze_initial_template(output_dir: Path, requirements_dir: Path, *, revisio
                             tooling_source: Path | None = None) -> Path:
     """Freeze a sanitized application snapshot, optionally at an exact Git checkpoint."""
     snapshot = Path(tempfile.mkdtemp(prefix="arcbench-initial-template-"))
+    try:
+        requirement_prefix = requirements_dir.resolve().relative_to(output_dir.resolve()).parts
+    except ValueError:
+        requirement_prefix = ()
     if revision is None:
         for relative in sorted(git_files(output_dir)):
             source = output_dir / relative
@@ -211,6 +215,7 @@ def freeze_initial_template(output_dir: Path, requirements_dir: Path, *, revisio
                 relative = member.name
                 path = Path(relative)
                 if (member.isdir() or relative.startswith((".arc/", ".runtime/"))
+                        or (requirement_prefix and path.parts[:len(requirement_prefix)] == requirement_prefix)
                         or path.name == ".env" or path.name.startswith(".env.")
                         or path.name.lower() in {"requirements.yaml", "requirements.yml"}):
                     continue

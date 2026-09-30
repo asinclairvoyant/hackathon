@@ -602,8 +602,10 @@ class KernelIsolationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "output"
             output.mkdir()
-            requirements = Path(directory) / "requirements"
+            requirements = output / "requirements"
             requirements.mkdir()
+            (requirements / "reference").mkdir()
+            (requirements / "reference/private.txt").write_text("raw requirement reference")
 
             def git(*args):
                 return subprocess.run(["git", *args], cwd=output, check=True,
@@ -642,6 +644,7 @@ class KernelIsolationTests(unittest.TestCase):
             revision = main._resume_test_snapshot_revision(output, b)
             self.assertEqual(revision, after_a)
             snapshot = freeze_initial_template(output, requirements, revision=revision)
+            self.assertFalse((snapshot / "requirements/reference/private.txt").exists())
             workspace = prepare_agent_workspace(
                 output, requirements, "test", set(), initial_template=snapshot,
                 include_product_code=True, snapshot_revision=revision,
