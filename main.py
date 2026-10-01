@@ -2333,10 +2333,16 @@ def _commit_authorization_prompt(module: RequirementModule, test_report: str) ->
         {test_report}
         ```
 
-        You are now authorized to commit. Do not change any file. Review the existing diff, compose
-        one concise message in the form `{module.node_id} (implementation): <summary>`, and use the
-        checkpoint skill to create exactly one commit. Confirm the final HEAD and clean status, then
-        report the message and hash.
+        You are now authorized to commit the already-verified working tree, not to implement or fix
+        anything further. This is a read-only inspection and commit phase: do not create, edit,
+        delete, rename, auto-format, or generate ANY working-tree file, including temporary files.
+        Do not run commands that modify working-tree files. If the runner detects any file change
+        during this phase, it raises an error and immediately terminates this leaf's workflow;
+        there is no repair or retest opportunity after this commit authorization.
+
+        Review the existing diff using read-only commands, compose one concise message in the form
+        `{module.node_id} (implementation): <summary>`, and use the checkpoint skill to create
+        exactly one commit. Confirm the final HEAD and clean status, then report the message and hash.
         """
     ).strip()
 

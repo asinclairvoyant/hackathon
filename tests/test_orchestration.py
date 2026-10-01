@@ -366,6 +366,14 @@ class DependencySetupTests(unittest.TestCase):
 
 
 class RequirementContextTests(unittest.TestCase):
+    def test_commit_prompt_prohibits_all_worktree_edits_and_warns_of_abort(self):
+        prompt = main._commit_authorization_prompt(leaf("CURRENT"), "all gates passed")
+        self.assertRegex(prompt, r"not to implement or fix\s+anything further")
+        self.assertIn("do not create, edit,", prompt)
+        self.assertIn("including temporary files", prompt)
+        self.assertIn("immediately terminates this leaf's workflow", prompt)
+        self.assertIn("no repair or retest opportunity", prompt)
+
     def test_implementation_prompts_explicitly_list_protection_and_review_budget(self):
         current = leaf("CURRENT")
         specs = main._scenario_test_specs(current)
