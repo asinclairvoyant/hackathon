@@ -54,6 +54,17 @@ class TemplateCopyTests(unittest.TestCase):
 
 
 class DesignPhaseTests(unittest.TestCase):
+    def test_design_prompt_requires_bounded_structural_yaml_review(self):
+        instructions = main._design_developer_instructions()
+        prompt = main._design_prompt()
+        self.assertIn("Never run `cat requirements.yaml`", instructions)
+        self.assertIn("even in consecutive chunks", instructions)
+        self.assertIn("under about 8,000 characters", instructions)
+        self.assertIn("Parse its tree", prompt)
+        self.assertIn("Read leaf descriptions without their", prompt)
+        self.assertIn("Read the exact scenario steps only", prompt)
+        self.assertIn("Loading the entire YAML internally with PyYAML is fine", prompt)
+
     def test_role_prompts_do_not_require_using_every_template_component(self):
         instructions = (
             main._design_developer_instructions(),

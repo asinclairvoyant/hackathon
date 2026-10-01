@@ -382,7 +382,10 @@ def _design_developer_instructions() -> str:
         may already be implemented. A byte-for-byte copy of the complete original
         requirements.yaml is available at ./requirements.yaml in this private workspace. Use
         your file tools to read it as needed; its contents are intentionally not in the initial
-        prompt. Do not modify it.
+        prompt. Do not modify it. Never run `cat requirements.yaml` or otherwise dump the complete
+        YAML into a tool result, even in consecutive chunks. You may load the whole file internally
+        with a YAML parser, but print only bounded, task-relevant fields from each query. Avoid
+        repeating large outputs; keep each requirement-inspection result under about 8,000 characters.
 
         Your only persistent change is {DESIGN_DOCUMENT}. Do not change application source,
         configuration, dependencies, tests, fixtures, or any other file. Do not create a commit;
@@ -407,9 +410,23 @@ def _design_prompt() -> str:
         ARCHITECTURE.md, then write a brief global design document at {DESIGN_DOCUMENT}.
         Target approximately 500-900 words and stay under 6,000 characters. Include a concrete
         technical route, module/interface boundaries, state ownership and persistence rules,
-        cross-feature invariants, and the top risks or fallback decisions. Read the YAML
-        selectively with your own tools; do not copy its scenarios into the design. Use only the
-        supplied requirements and starter files; do not implement any requirement.
+        cross-feature invariants, and the top risks or fallback decisions.
+
+        Inspect the original YAML in stages with your own tools, without dumping the full file:
+        1. Parse its tree and inspect ROOT and folder descriptions, plus every leaf's ID, name,
+           and dependencies. Print a compact outline, batching it if necessary.
+        2. Work through top-level domains in small batches. Read leaf descriptions without their
+           `children` or `scenarios`; identify ownership, persistence, cross-feature contracts,
+           exclusions, and dependencies. Do not repeatedly print the same material.
+        3. Read the exact scenario steps only for nodes where a contract, exception, or negative
+           constraint remains ambiguous. Do not list every scenario or copy scenarios into the design.
+        4. Inspect the starter's manifests, architecture guidance, and relevant backend/frontend
+           entry points and public interfaces. Draft the short architecture, then check its concrete
+           claims against the relevant original nodes. The YAML is authoritative.
+
+        Loading the entire YAML internally with PyYAML is fine; outputting the entire YAML to
+        your context is not. Use only the supplied requirements and starter files; do not
+        implement any requirement.
         """
     ).strip()
 
