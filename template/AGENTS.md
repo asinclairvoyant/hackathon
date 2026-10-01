@@ -9,6 +9,8 @@ Build each feature from the current requirement's observable behavior. Keep HTTP
 handlers thin, put data changes and decisions in feature services, and keep UI
 components focused on presentation. Reuse `backend/src/platform`,
 `backend/src/database`, `frontend/src/ui`, and `frontend/src/hooks` where they fit.
+The scaffold and public component libraries are optional building blocks; using every supplied
+module or component is not required.
 For selectable controls, check the supplied combobox, menu, and multi-select
 patterns before writing new keyboard and focus handling. For forms and lists,
 consider the state hooks; for permissions, compute action results from the same

@@ -5,6 +5,8 @@ This template is a single-port web application. The frontend is built with Vite 
 See `ARCHITECTURE.md` for the task-neutral module boundaries and implementation workflow.
 The tests bundled with this template cover only its reusable components and infrastructure;
 they do not encode or validate requirements of any particular task.
+The scaffold and public component libraries are optional building blocks: reuse suitable pieces,
+but no task must use every supplied module or component.
 
 ## Project Layout
 

@@ -54,6 +54,16 @@ class TemplateCopyTests(unittest.TestCase):
 
 
 class DesignPhaseTests(unittest.TestCase):
+    def test_role_prompts_do_not_require_using_every_template_component(self):
+        instructions = (
+            main._design_developer_instructions(),
+            main._test_developer_instructions(Path("/skills")),
+            main._implement_developer_instructions(Path("/skills")),
+        )
+        for prompt in instructions:
+            self.assertRegex(prompt, r"template scaffold and public\s+component libraries")
+            self.assertRegex(prompt, r"(?:need not|do not need)(?: to)? use every supplied")
+
     def test_design_runs_before_leaf_work_and_commits_only_document(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

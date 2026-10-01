@@ -8,6 +8,9 @@ requirement at a time.
 - `main.py`: the Codex agent entrypoint.
 - `template/`: the starter application. Its contents are copied directly into the output directory.
 
+The template scaffold and public component libraries are optional building blocks. Agents should
+reuse suitable parts when helpful, but are not required to use every supplied module or component.
+
 ## Entrypoint Contract
 
 ARC-Bench runs your agent like this:
