@@ -29,6 +29,7 @@ PROTECTED_TEST_INFRASTRUCTURE_FILES = (
     "backend/src/database/prepare_e2e.js",
     "backend/src/database/test_harness.js",
 )
+DESIGN_DOCUMENT_MAX_CHARS = 15_000
 
 
 def _implementation_test_policy() -> str:
@@ -389,8 +390,10 @@ def _design_developer_instructions() -> str:
 
         Your only persistent change is {DESIGN_DOCUMENT}. Do not change application source,
         configuration, dependencies, tests, fixtures, or any other file. Do not create a commit;
-        the runner validates and commits the document. Keep it concise and actionable. Cover the
-        selected technical route, module ownership, data and mutation boundaries, cross-feature
+        the runner validates and commits the document. Aim for 10,000-12,000 characters when the
+        requirements warrant it; 15,000 characters is a hard maximum. Do not pad a simpler design
+        to meet the target. Keep it concise and actionable. Cover the selected technical route,
+        module ownership, data and mutation boundaries, cross-feature
         invariants, and important risks or fallback decisions. Reuse the starter's general-purpose
         capabilities where suitable; do not duplicate or contradict its existing guidance without
         a requirement-driven reason. The template scaffold and public component libraries are
@@ -407,10 +410,12 @@ def _design_prompt() -> str:
     return textwrap.dedent(
         f"""
         Inspect ./requirements.yaml and the starter application, including README.md and
-        ARCHITECTURE.md, then write a brief global design document at {DESIGN_DOCUMENT}.
-        Target approximately 500-900 words and stay under 6,000 characters. Include a concrete
-        technical route, module/interface boundaries, state ownership and persistence rules,
-        cross-feature invariants, and the top risks or fallback decisions.
+        ARCHITECTURE.md, then write a global design document at {DESIGN_DOCUMENT}.
+        Recommended length: 10,000-12,000 characters when the task's complexity justifies it;
+        hard limit: 15,000 characters. A shorter complete design is better than filler. Include a
+        concrete technical route, module/interface boundaries, state ownership and persistence
+        rules, cross-feature contracts and their requirement IDs, exceptions or negative
+        constraints, and the top risks or fallback decisions. Do not copy scenarios into the design.
 
         Inspect the original YAML in stages with your own tools, without dumping the full file:
         1. Parse its tree and inspect ROOT and folder descriptions, plus every leaf's ID, name,
@@ -421,7 +426,7 @@ def _design_prompt() -> str:
         3. Read the exact scenario steps only for nodes where a contract, exception, or negative
            constraint remains ambiguous. Do not list every scenario or copy scenarios into the design.
         4. Inspect the starter's manifests, architecture guidance, and relevant backend/frontend
-           entry points and public interfaces. Draft the short architecture, then check its concrete
+           entry points and public interfaces. Draft the architecture, then check its concrete
            claims against the relevant original nodes. The YAML is authoritative.
 
         Loading the entire YAML internally with PyYAML is fine; outputting the entire YAML to
@@ -436,9 +441,9 @@ def _validate_design_document(workspace: Path) -> str:
     if document_path.is_symlink() or not document_path.is_file():
         raise RuntimeError(f"Design agent did not create a regular {DESIGN_DOCUMENT}")
     content = document_path.read_text(encoding="utf-8").strip()
-    if not 100 <= len(content) <= 6000:
+    if not 100 <= len(content) <= DESIGN_DOCUMENT_MAX_CHARS:
         raise RuntimeError(
-            f"Design document must contain 100-6000 characters, got {len(content)}"
+            f"Design document must contain 100-{DESIGN_DOCUMENT_MAX_CHARS} characters, got {len(content)}"
         )
     return content
 
@@ -456,11 +461,12 @@ def _design_review_developer_instructions() -> str:
         where the design claims to reuse an interface or helper.
 
         This is an architecture consistency review, not a demand to reproduce every scenario in
-        a short design. Internal implementation choices are allowed when they do not impose new
+        the design. Internal implementation choices are allowed when they do not impose new
         user-facing behavior. If a claim contradicts requirements, invents a required behavior,
-        or omits a critical cross-feature constraint, correct the document yourself. Keep it brief
-        and under 6,000 characters. The YAML is authoritative. Your only permitted file change is
-        {DESIGN_DOCUMENT}; do not change the YAML, application code, tests, template guidance,
+        or omits a critical cross-feature constraint, correct the document yourself. Preserve useful
+        detail, aim for 10,000-12,000 characters when warranted, and never exceed 15,000 characters.
+        Do not pad it merely to meet the target. The YAML is authoritative. Your only permitted
+        file change is {DESIGN_DOCUMENT}; do not change the YAML, application code, tests, template guidance,
         configuration, or dependencies. Do not create a commit; the runner validates and commits
         the reviewed document. If the design is sound, leave it unchanged.
 
@@ -532,6 +538,15 @@ def _test_developer_instructions(skills_dir: Path, *, implementation_snapshot: b
         need not use every supplied module or component. Required Playwright and runner contracts
         still apply.
         {snapshot_description}
+        Keep workspace inspection bounded. By default, after the required Git checks, read only
+        {DESIGN_DOCUMENT}, backend/playwright.config.js, backend/src/database/seed_db.js, and
+        backend/src/database/prepare_e2e.js, plus a prior acceptance test only if its setup is
+        needed for this leaf. Do not browse application routes, pages, UI components, migrations,
+        manifests, or broad file trees to infer test expectations. Open one additional relevant
+        file only when a specific unresolved runtime/setup question requires it; explain that
+        question briefly before the read. Do not inspect traceability/checkpoint script source or
+        help output unless a supplied command fails. Read the required skill instructions, then
+        use the exact commands in the task prompt rather than researching their implementation.
         The live application, original Git objects, and raw requirements YAML remain inaccessible.
         Do not run the application or treat snapshot behavior as the acceptance oracle;
         derive expectations from the supplied scenarios. The local backend/playwright.config.js is
@@ -562,9 +577,13 @@ def _test_developer_instructions(skills_dir: Path, *, implementation_snapshot: b
         seed files, and traceability records as one checkpoint.
         The one-line message must have the form `<requirement-id> (tests): <concise summary>`.
         The tests may fail before implementation; never weaken them to obtain a passing result.
+        After writing the files, make one focused review against the supplied scenarios and one
+        final `git status --short` scope check. Run Playwright `--list` once; repeat it only after
+        changing a test to fix discovery. Register traceability and commit once. The checkpoint
+        command reports the commit hash. After a successful commit, do not reread files, inspect
+        Git again, or make further tool calls; immediately report the checkpoint message and hash.
         Do not edit anything after the commit unless the runner explicitly sends its single
         validation-repair turn. In that turn you may correct the tests and amend the checkpoint.
-        Report the final checkpoint message and hash.
         """
     ).strip()
 
@@ -832,6 +851,25 @@ def _test_prompt(
         }
         for spec in test_specs
     ]
+    traceability_script = skills_dir / "arcbench-traceability" / "scripts" / "arc_traceability.py"
+    traceability_commands = "\n".join(
+        "python " + shlex.quote(str(traceability_script))
+        + " upsert-test --project-dir . --payload-json "
+        + shlex.quote(json.dumps({
+            "test_id": f"{module.node_id}.TEST.{spec.scenario_id}",
+            "req_id": module.node_id,
+            "scenario_id": spec.scenario_id,
+            "type": "e2e",
+            "file_path": spec.test_file,
+        }, ensure_ascii=False, separators=(",", ":")))
+        for spec in test_specs
+    )
+    checkpoint_script = skills_dir / "arcbench-checkpoint" / "scripts" / "arc_checkpoint.py"
+    checkpoint_message = f"{module.node_id} (tests): cover {len(test_specs)} scenarios"
+    checkpoint_command = (
+        "python " + shlex.quote(str(checkpoint_script))
+        + " commit --project-dir . --message " + shlex.quote(checkpoint_message)
+    )
     snapshot_guidance = (
         "A read-only snapshot through the leaf two positions before this one is available at "
         ".runtime/template, with a copy of product files and prior tests in this workspace. "
@@ -892,8 +930,10 @@ def _test_prompt(
         label, use getByLabel('...', {{ exact: true }}) to target that control unambiguously.
 
         Inspect backend/src/database/seed_db.js and backend/src/database/prepare_e2e.js in this
-        workspace to understand the available reset mechanism. Do not assume data from a prior
-        test or modify the shared seed file. If a prerequisite is prepared through UI steps, make
+        workspace to understand the available reset mechanism. Keep the other starter reads to
+        the bounded list in your developer instructions unless a specific setup issue requires
+        one additional file. Do not assume data from a prior test or modify the shared seed file.
+        If a prerequisite is prepared through UI steps, make
         that preparation repeatable on a fresh reset and check its intended state without adding
         unrelated acceptance assertions. If the required UI belongs to the immediately preceding
         leaf and is absent from your snapshot, rely on its supplied requirement contract and
@@ -904,14 +944,26 @@ def _test_prompt(
         behavior. The local Playwright configuration preserves the snapshot's baseURL: use
         page.goto('/') and relative navigation, not an invented
         absolute URL, localhost port or BASE_URL fallback. Do not change the Playwright config.
-        Use the traceability skill to register one test row
-        per mapping with req_id={module.node_id}, the exact scenario_id and file_path. Verify that
-        Playwright `--list` discovers at least one test per file. Do not use `test.skip`,
+        Verify that Playwright `--list` discovers at least one test per file. Do not use `test.skip`,
         `test.fixme`, `test.fail`, `test.only`, or generated/parameterized cases. Commit the test
         phase only after this discovery command succeeds and lists every file:
         ```text
         {discovery_command}
         ```
+        Then use these exact traceability commands once; each command registers one scenario with
+        a stable test_id, req_id={module.node_id}, scenario_id, type, and file_path. The payload
+        is complete; do not inspect the script source or run its --help unless a command fails:
+        ```sh
+        {traceability_commands}
+        ```
+        Then make one `git status --short` check for out-of-scope files and run this exact
+        checkpoint command once. It prints the commit hash in its JSON result:
+        ```sh
+        {checkpoint_command}
+        ```
+        On success, stop using tools immediately and report that message and hash. Do not
+        reread tests, recheck Git, or perform an extra post-commit verification; the runner
+        independently validates test scope, structure, and Playwright discovery.
         Your first shell checks must be `git status --short` and `git log -5 --oneline`.
         """
     ).strip()

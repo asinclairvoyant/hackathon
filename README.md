@@ -35,9 +35,10 @@ not embedded in its initial prompt. It also inspects the existing starter applic
 general-purpose `ARCHITECTURE.md`. It may write only `docs/architecture.md`, a concise technical
 route and cross-feature contract. A separate design-review agent then reads the complete YAML
 and draft with file tools, checks concrete design claims against requirement exceptions, and may
-correct only that document. The runner requires an explicit review verdict, validates the final
-document, and checkpoints it before starting leaf agents. A resumed run reuses an existing design
-document or creates and reviews one if missing.
+correct only that document. The recommended length is 10,000-12,000 characters when warranted,
+with a 15,000-character hard limit; shorter complete designs are acceptable. The runner requires
+an explicit review verdict, validates the final document, and checkpoints it before starting leaf
+agents. A resumed run reuses an existing design document or creates and reviews one if missing.
 The document is read-only to later agents and remains visible in test snapshots, including older
 snapshot revisions that predate its commit. Requirement YAML takes precedence over design choices;
 test agents may use the design to understand structure, never as an acceptance oracle.
@@ -85,6 +86,10 @@ generated, or skipped tests, prevents the test agent from changing product files
 the tests before implementation begins. Leaves without scenarios are rejected because their test
 gate would be undefined. When a requirement tree omits scenario IDs, the runner silently assigns
 stable IDs such as `REQ-1-1-1-SCN-1`.
+Test agents default to a bounded read of the design and E2E runtime/seed contracts, with targeted
+extra reads only for a concrete setup question. Their prompts supply exact traceability and
+checkpoint commands. They still run Playwright `--list`, then make one scope check and commit;
+after a successful commit they return immediately without repeated file or Git inspection.
 For each scenario, the test agent checks whether the default seed described by its supplied
 requirements satisfies the GIVEN state. If so, it should not create another seed. Only a
 scenario needing additional or conflicting initial state may add a matching declarative

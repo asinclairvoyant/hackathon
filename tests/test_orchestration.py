@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import io
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -64,6 +65,9 @@ class DesignPhaseTests(unittest.TestCase):
         self.assertIn("Read leaf descriptions without their", prompt)
         self.assertIn("Read the exact scenario steps only", prompt)
         self.assertIn("Loading the entire YAML internally with PyYAML is fine", prompt)
+        self.assertIn("10,000-12,000 characters", prompt)
+        self.assertIn("15,000 characters", prompt)
+        self.assertIn("15,000 characters", main._design_review_developer_instructions())
 
     def test_role_prompts_do_not_require_using_every_template_component(self):
         instructions = (
@@ -227,8 +231,10 @@ class DesignPhaseTests(unittest.TestCase):
                 main._validate_design_document(root)
             target = root / main.DESIGN_DOCUMENT
             target.parent.mkdir(parents=True)
-            target.write_text("x" * 6001)
-            with self.assertRaisesRegex(RuntimeError, "100-6000"):
+            target.write_text("x" * 15_000)
+            self.assertEqual(len(main._validate_design_document(root)), 15_000)
+            target.write_text("x" * 15_001)
+            with self.assertRaisesRegex(RuntimeError, "100-15000"):
                 main._validate_design_document(root)
 
     def test_design_agent_is_document_only_and_implement_cannot_edit_it(self):
@@ -430,6 +436,41 @@ class RequirementContextTests(unittest.TestCase):
         self.assertIn("copy of product files and prior tests in this workspace", boundary_prompt)
         self.assertIn("two positions before this one", boundary_instructions)
         self.assertNotIn("never refreshes", boundary_instructions)
+
+    def test_test_prompt_bounds_inspection_and_supplies_exact_checkpoint_commands(self):
+        current = leaf("REQ-1-1-1")
+        current.subtree["scenarios"].append({
+            "name": "second flow",
+            "steps": [{"keyword": "THEN", "content": "another visible result"}],
+        })
+        specs = main._scenario_test_specs(current)
+        prompt = main._test_prompt(current, Path("/requirements"), [], Path("/skills"), "handoff", specs)
+        instructions = main._test_developer_instructions(Path("/skills"))
+
+        self.assertIn("Keep workspace inspection bounded", instructions)
+        self.assertIn("Do not browse application routes, pages, UI components, migrations", instructions)
+        self.assertIn("specific unresolved runtime/setup question", instructions)
+        self.assertIn("one focused review", instructions)
+        self.assertIn("Run Playwright `--list` once", instructions)
+        self.assertIn("After a successful commit, do not reread files", instructions)
+        self.assertIn("Playwright `--list` discovers", prompt)
+        self.assertIn("On success, stop using tools immediately", prompt)
+
+        commands = [shlex.split(line) for line in prompt.splitlines()
+                    if "arc_traceability.py upsert-test" in line]
+        self.assertEqual(len(commands), len(specs))
+        for command, spec in zip(commands, specs):
+            payload = json.loads(command[command.index("--payload-json") + 1])
+            self.assertEqual(payload, {
+                "test_id": f"{current.node_id}.TEST.{spec.scenario_id}",
+                "req_id": current.node_id,
+                "scenario_id": spec.scenario_id,
+                "type": "e2e",
+                "file_path": spec.test_file,
+            })
+        checkpoint = next(shlex.split(line) for line in prompt.splitlines()
+                          if "arc_checkpoint.py commit" in line)
+        self.assertEqual(checkpoint[-2:], ["--message", "REQ-1-1-1 (tests): cover 2 scenarios"])
 
     def test_regression_failure_prompts_explain_old_test_risk_and_review_request(self):
         specs = main._scenario_test_specs(leaf("CURRENT"))
