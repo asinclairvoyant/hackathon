@@ -83,19 +83,28 @@ contain any number of direct `test(...)` cases as long as it contains at least o
 assigns deterministic file names, rejects missing or extra scenario files, rejects focused,
 generated, or skipped tests, prevents the test agent from changing product files, and checkpoints
 the tests before implementation begins. Leaves without scenarios are rejected because their test
-gate would be undefined. The two supported ARC-Bench requirement trees omit scenario IDs by design,
-so the runner silently assigns stable IDs such as `REQ-1-1-1-SCN-1`.
+gate would be undefined. When a requirement tree omits scenario IDs, the runner silently assigns
+stable IDs such as `REQ-1-1-1-SCN-1`.
+For each scenario, the test agent checks whether the default seed described by its supplied
+requirements satisfies the GIVEN state. If so, it should not create another seed. Only a
+scenario needing additional or conflicting initial state may add a matching declarative
+`.seed.json` beside its `.spec.js`. The JSON describes requirement-derived state, without
+SQL, implementation IDs, or a runner-imposed product schema. One file may map exact Playwright
+case titles to different fixtures. The implementation agent provides the schema-specific
+`seedScenario(fixture, db)` adapter in `backend/src/database/seed_db.js`; the runner selects
+the same seed for each case in current-leaf, local-regression, and global-regression gates.
 If the test agent's first turn fails scope, structure, or Playwright discovery validation, the
 runner sends a concise error back to the same session for exactly one repair turn. Plain errors
 are passed directly; errors containing stacks include only the two most recent stacks. The
 workspace stays private until the repaired tests pass every validation. A second failure ends
 the test phase and is logged.
 
-The implementation runs in a separate persistent session. All scenario files and Playwright/DB
+The implementation runs in a separate persistent session. All scenario and optional seed files and Playwright/DB
 test infrastructure are hash-protected. The runner calls the Playwright CLI directly, builds the
 frontend fresh, then runs each gate in one Playwright process with one worker. Temporary copies of
-the scenario files add a `beforeEach` hook that resets/seeds the database inside the running app
-process; the original scenario files are unchanged and the copies are removed after the gate. The
+the scenario files add a `beforeEach` hook that resets the database inside the running app
+process and selects either the shared default or that file's optional custom seed, by exact case
+title when needed. The original scenario files are unchanged and the copies are removed after the gate. The
 runner parses JSON reports to reject missing, failed, flaky, or skipped cases. Dependencies and
 browser installation are managed by the trusted runner.
 
@@ -112,7 +121,8 @@ Each implementation attempt must pass:
 
 Implementation developer, initial-task and repair prompts explicitly forbid changes to
 `backend/playwright.config.js`, `backend/src/database/prepare_e2e.js`,
-`backend/src/database/test_harness.js`, and every `backend/test-e2e/**/*.spec.js` file.
+`backend/src/database/test_harness.js`, and every `backend/test-e2e/**/*.spec.js` and
+`backend/test-e2e/**/*.seed.json` file.
 
 On any implementation turn, the implementation agent can call the native Codex dynamic tool
 `request_test_review(reason, evidence)` to report a concrete contradiction between a test and its
@@ -136,7 +146,7 @@ gate attempt, both before and after review. A review requested before any gate f
 post-review repair prompt without a runner error report.
 It selects relevant tests and projected YAML files under `review-requirements/` using ordinary
 Codex file tools. The workspace contains complete current and completed leaf requirements,
-their tests, and product code, but no future-leaf requirements or tests. Test infrastructure
+their tests and optional seeds, and product code, but no future-leaf requirements or tests. Test infrastructure
 remains protected. The reviewer logs changed
 test paths. Scope, structure and discovery are revalidated, and any changed earlier leaf is
 forced into subsequent implementation gates, then the original implement session continues
@@ -223,13 +233,13 @@ is the official npm registry; `ARCBENCH_BENCHMARK_NPM_REGISTRY` selects another 
 
 ```bash
 python3 scripts/benchmark_versions.py prepare \
-  --output benchmarks/runs/spreadsheet-10 \
-  --requirements /path/to/spreadsheet-requirements \
+  --output benchmarks/runs/task-10 \
+  --requirements /path/to/requirements \
   --env-file /path/to/model.env \
   --local-submit /path/to/hackathon-local-simulation/local_submit.py \
   --leaves 10
-python3 scripts/benchmark_versions.py run --output benchmarks/runs/spreadsheet-10
-python3 scripts/benchmark_versions.py report --output benchmarks/runs/spreadsheet-10
+python3 scripts/benchmark_versions.py run --output benchmarks/runs/task-10
+python3 scripts/benchmark_versions.py report --output benchmarks/runs/task-10
 ```
 
 The image must already contain the Python SDK, ARC runtime, Node, npm, and browser
