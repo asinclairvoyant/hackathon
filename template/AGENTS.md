@@ -9,6 +9,11 @@ Build each feature from the current requirement's observable behavior. Keep HTTP
 handlers thin, put data changes and decisions in feature services, and keep UI
 components focused on presentation. Reuse `backend/src/platform`,
 `backend/src/database`, `frontend/src/ui`, and `frontend/src/hooks` where they fit.
+Register new HTTP routes through `backend/src/routes/index.js`; keep `app.js` free of
+database initialization and seed side effects. Add schema migrations only through
+`backend/src/database/migrations/index.js` and its single transaction runner.
+Import shared UI components through `frontend/src/ui`; do not create a parallel
+component library just because an optional public package is present.
 The scaffold and public component libraries are optional building blocks; using every supplied
 module or component is not required.
 For selectable controls, check the supplied combobox, menu, and multi-select

@@ -12,11 +12,13 @@ but no task must use every supplied module or component.
 
 - `frontend/`: React, Vite, Tailwind, Vitest, and frontend tests.
 - `backend/`: Express, SQLite runtime helpers, backend Vitest tests, and Playwright E2E tests.
-- `backend/src/app.js`: Express app, `/api/health`, static frontend hosting, and SPA fallback.
-- `backend/src/index.js`: Backend process entrypoint.
+- `backend/src/app.js`: side-effect-free Express assembly: route registration, API 404, SPA hosting, and error handling.
+- `backend/src/index.js`: waits for database initialization and default seeding before listening.
+- `backend/src/routes/`: generic health route and a registry for requirement-derived routes.
+- `backend/src/core/serve_frontend.js`: compiled frontend hosting and SPA fallback.
 - `backend/src/platform/`: task-neutral HTTP, validation, authorization, and pagination helpers.
-- `backend/src/database/migrations/`: ordered, transactional schema migrations.
-- `frontend/src/ui/`: accessible, task-neutral interface primitives.
+- `backend/src/database/migration_runner.js` and `migrations/index.js`: one ordered, transactional migration path.
+- `frontend/src/ui/`: the single public set of accessible, task-neutral interface primitives.
 - `frontend/src/hooks/`: reusable client state helpers.
 - `frontend/src/permissions/`: display helpers for server-computed action results.
 
@@ -92,7 +94,7 @@ cd ../backend
 npm run start
 ```
 
-The backend listens on `PORT` when set, otherwise it uses the template port configured by ARC. After startup, the backend serves the compiled frontend and API routes from the same origin.
+The backend listens on `PORT` when set, otherwise it uses the template port configured by ARC. It does not accept requests until schema initialization and default seeding succeed. Importing `app.js` alone never seeds data; isolated E2E tests control their own reset and seed lifecycle. After startup, the backend serves the compiled frontend and API routes from the same origin.
 
 Health check:
 
@@ -155,3 +157,8 @@ npm run test:all
 - Test helpers create isolated SQLite files under `.arc-test-db`.
 - `npm run db:seed` runs the template seed entrypoint.
 - `npm run db:prepare:e2e` prepares an isolated E2E database.
+- Migrations are registered in `backend/src/database/migrations/index.js`. Each migration has a stable ID and either an `up` function or a list of SQL `statements`; both use the same runner and history table.
+
+## Optional Public Libraries and UI
+
+`frontend/src/ui/index.ts` is the only public UI component entrypoint. It includes forms, dialogs, menus, tabs, feedback, file selection, and other neutral primitives in one visual style. The optional `useKeyboardShortcut` hook lives in `frontend/src/hooks/`. `radix-ui` supplies dialog behavior; `react-data-grid` and backend `papaparse` are available as public libraries when requirements call for them. None is mandatory or evidence that an application feature has been implemented.

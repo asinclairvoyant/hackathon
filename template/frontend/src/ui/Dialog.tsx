@@ -1,5 +1,5 @@
-import { useEffect, useId, useRef, type ReactNode } from 'react';
-import { Button } from './Button';
+import type { ReactNode } from 'react';
+import { Dialog as RadixDialog } from 'radix-ui';
 
 type DialogProps = {
   open: boolean;
@@ -10,31 +10,22 @@ type DialogProps = {
 };
 
 export function Dialog({ open, title, onClose, children, actions }: DialogProps) {
-  const dialogRef = useRef<HTMLDialogElement>(null);
-  const titleId = useId();
-
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (open && !dialog.open) dialog.showModal();
-    if (!open && dialog.open) dialog.close();
-    return () => { if (dialog.open) dialog.close(); };
-  }, [open]);
-
   return (
-    <dialog ref={dialogRef} aria-labelledby={titleId}
-      onCancel={(event) => { event.preventDefault(); onClose(); }}
-      onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}
-      className="m-auto w-[min(100%-2rem,32rem)] rounded-lg border border-gray-200 bg-white p-0 text-gray-900 shadow-xl backdrop:bg-black/50"
-    >
-      <div className="space-y-4 p-5">
-        <div className="flex items-start justify-between gap-4">
-          <h2 id={titleId} className="text-lg font-semibold">{title}</h2>
-          <Button variant="quiet" size="sm" onClick={onClose} aria-label="Close dialog">×</Button>
-        </div>
-        <div>{children}</div>
-        {actions && <div className="flex justify-end gap-2">{actions}</div>}
-      </div>
-    </dialog>
+    <RadixDialog.Root open={open} onOpenChange={(nextOpen) => { if (!nextOpen) onClose(); }}>
+      <RadixDialog.Portal>
+        <RadixDialog.Overlay className="fixed inset-0 z-40 bg-black/50" />
+        <RadixDialog.Content aria-describedby={undefined} className="fixed left-1/2 top-1/2 z-50 max-h-[90vh] w-[min(32rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 overflow-auto rounded-lg border border-gray-200 bg-white p-5 text-gray-900 shadow-xl focus-visible:outline-2 focus-visible:outline-blue-700">
+          <div className="space-y-4">
+            <div className="flex items-start justify-between gap-4">
+              <RadixDialog.Title className="text-lg font-semibold">{title}</RadixDialog.Title>
+              <RadixDialog.Close type="button" aria-label="Close dialog"
+                className="rounded-md px-3 py-1.5 text-sm text-gray-800 hover:bg-gray-100 focus-visible:outline-2 focus-visible:outline-blue-700">×</RadixDialog.Close>
+            </div>
+            <div>{children}</div>
+            {actions && <div className="flex justify-end gap-2">{actions}</div>}
+          </div>
+        </RadixDialog.Content>
+      </RadixDialog.Portal>
+    </RadixDialog.Root>
   );
 }

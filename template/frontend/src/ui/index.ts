@@ -1,4 +1,4 @@
-export { Alert, EmptyState, Spinner } from './Feedback';
+export { Alert, EmptyState, InlineAlert, Spinner } from './Feedback';
 export { Badge } from './Badge';
 export { Breadcrumbs } from './Breadcrumbs';
 export { Button } from './Button';
@@ -9,6 +9,7 @@ export { ConfirmDialog } from './ConfirmDialog';
 export { DataTable } from './DataTable';
 export type { TableColumn } from './DataTable';
 export { Dialog } from './Dialog';
+export { FilePicker } from './FilePicker';
 export { MenuButton } from './MenuButton';
 export type { MenuItem } from './MenuButton';
 export { MultiSelect } from './MultiSelect';

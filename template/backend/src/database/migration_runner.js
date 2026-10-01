@@ -25,19 +25,41 @@ function exec(database, sql) {
   });
 }
 
-async function applyMigrations(database, migrations) {
+async function applyMigrations(database, migrations = []) {
+  const seen = new Set();
+  const steps = migrations.map((migration) => {
+    if (!migration || typeof migration.id !== 'string' || !migration.id.trim() ||
+        seen.has(migration.id)) {
+      throw new TypeError('Each schema migration needs a unique non-empty id');
+    }
+    const hasUp = Object.hasOwn(migration, 'up');
+    const hasStatements = Object.hasOwn(migration, 'statements');
+    if (hasUp === hasStatements) {
+      throw new TypeError(`Migration ${migration.id} needs exactly one of up or statements`);
+    }
+    let up = migration.up;
+    if (hasStatements) {
+      if (!Array.isArray(migration.statements) || !migration.statements.length ||
+          migration.statements.some((statement) => typeof statement !== 'string' || !statement.trim())) {
+        throw new TypeError(`Migration ${migration.id} needs non-empty SQL statements`);
+      }
+      up = async ({ run }) => {
+        for (const statement of migration.statements) await run(statement);
+      };
+    }
+    if (typeof up !== 'function') {
+      throw new TypeError(`Migration ${migration.id} needs an up function`);
+    }
+    seen.add(migration.id);
+    return { id: migration.id, up };
+  });
+
   await exec(database, `CREATE TABLE IF NOT EXISTS schema_migrations (
     id TEXT PRIMARY KEY,
     applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
   );`);
 
-  const seen = new Set();
-  for (const migration of migrations) {
-    if (!migration || typeof migration.id !== 'string' || !migration.id ||
-        typeof migration.up !== 'function' || seen.has(migration.id)) {
-      throw new TypeError('Each schema migration needs a unique id and up function');
-    }
-    seen.add(migration.id);
+  for (const migration of steps) {
     if (await get(database, 'SELECT id FROM schema_migrations WHERE id = ?', [migration.id])) {
       continue;
     }

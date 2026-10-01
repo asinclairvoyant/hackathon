@@ -1,4 +1,5 @@
 import axios from 'axios';
+import type { AxiosRequestConfig } from 'axios';
 
 const apiClient = axios.create({
   baseURL: '/api',
@@ -7,3 +8,9 @@ const apiClient = axios.create({
 });
 
 export default apiClient;
+
+/** Typed convenience wrapper; callers may also use the Axios client directly. */
+export async function apiRequest<T>(config: AxiosRequestConfig): Promise<T> {
+  const response = await apiClient.request<T>(config);
+  return response.data;
+}

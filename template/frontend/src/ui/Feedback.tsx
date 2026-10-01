@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import type { HTMLAttributes, ReactNode } from 'react';
 import { classes } from './classes';
 
 type AlertProps = { children: ReactNode; tone?: 'info' | 'success' | 'warning' | 'error'; className?: string };
@@ -13,6 +13,13 @@ const tones = {
 export function Alert({ children, tone = 'info', className }: AlertProps) {
   return <div role={tone === 'error' ? 'alert' : 'status'}
     className={classes('rounded-md border px-4 py-3 text-sm', tones[tone], className)}>{children}</div>;
+}
+
+type InlineAlertProps = HTMLAttributes<HTMLParagraphElement> & { tone?: 'error' | 'info' };
+
+export function InlineAlert({ tone = 'error', className, ...props }: InlineAlertProps) {
+  return <p {...props} role={tone === 'error' ? 'alert' : 'status'}
+    className={classes('text-sm', tone === 'error' ? 'text-red-700' : 'text-blue-700', className)} />;
 }
 
 export function Spinner({ label = 'Loading' }: { label?: string }) {
