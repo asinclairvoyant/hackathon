@@ -385,6 +385,9 @@ class RequirementContextTests(unittest.TestCase):
         test_instructions = main._test_developer_instructions(Path("/skills"))
         self.assertIn(main.DESIGN_DOCUMENT, test_instructions)
         self.assertIn("NOT an acceptance oracle", test_instructions)
+        self.assertIn("avoid relying on behavior not", test_instructions)
+        self.assertIn("even if the snapshot", test_instructions)
+        self.assertIn("a later test reviewer can correct", test_instructions)
         self.assertIn(main.DESIGN_DOCUMENT, prompts[0])
         self.assertIn("Prefer reusing or extending suitable platform", prompts[0])
         self.assertIn(".runtime/template", test_prompt)
@@ -408,6 +411,27 @@ class RequirementContextTests(unittest.TestCase):
         self.assertIn("copy of product files and prior tests in this workspace", boundary_prompt)
         self.assertIn("two positions before this one", boundary_instructions)
         self.assertNotIn("never refreshes", boundary_instructions)
+
+    def test_regression_failure_prompts_explain_old_test_risk_and_review_request(self):
+        specs = main._scenario_test_specs(leaf("CURRENT"))
+        for gate_report in (
+            "GATE: local-regression\nFILE: old.spec.js\nERROR STACK 1: old failure",
+            "- GATE: global-regression; FILE: old.spec.js; TEST: old case",
+        ):
+            for prompt in (
+                main._repair_prompt(gate_report, specs),
+                main._post_review_repair_prompt(gate_report, specs),
+            ):
+                self.assertIn("REGRESSION TEST WARNING", prompt)
+                self.assertIn("without knowing the contracts", prompt)
+                self.assertIn("its own requirement never defined", prompt)
+                self.assertIn("request_test_review(reason, evidence)", prompt)
+                self.assertIn("node=<ID> scenario=<ID>", prompt)
+        for prompt in (
+            main._repair_prompt("GATE: current-leaf\nFILE: current.spec.js", specs),
+            main._post_review_repair_prompt("", specs),
+        ):
+            self.assertNotIn("REGRESSION TEST WARNING", prompt)
 
     def test_implementation_repair_prompts_keep_complete_case_failures(self):
         specs = main._scenario_test_specs(leaf("CURRENT"))
