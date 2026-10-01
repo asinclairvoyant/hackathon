@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const sqlite3 = require('sqlite3').verbose();
+const { applyMigrations } = require('./migrations');
 
 const DEFAULT_DB_FILENAME = 'database.db';
 
@@ -68,13 +69,13 @@ async function initializeDatabase(options = {}) {
   const database = getDb();
   initPromise = (async () => {
     await runStatement(database, 'PRAGMA foreign_keys = ON;');
+    await applyMigrations(database, []);
 
     /**
      * Guide model instructions:
-     * 1. Use CREATE TABLE IF NOT EXISTS to create new tables.
-     * 2. When adding fields, use ALTER TABLE ... ADD COLUMN ... and guard it with existence checks or tolerant error handling.
-     * 3. Keep schema evolution idempotent and centralized in this file.
-     * 4. Reuse `db_runtime.js` for CRUD helpers and `test_harness.js` for test DB lifecycle instead of re-implementing one-off connection logic elsewhere.
+     * 1. Optionally pass ordered { id, statements } entries to applyMigrations above.
+     * 2. Otherwise keep schema evolution idempotent and centralized in this file.
+     * 3. Reuse `db_runtime.js` for CRUD helpers and `test_harness.js` for test DB lifecycle.
      */
   })();
 

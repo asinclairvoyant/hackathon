@@ -387,7 +387,9 @@ def _design_developer_instructions() -> str:
         configuration, dependencies, tests, fixtures, or any other file. Do not create a commit;
         the runner validates and commits the document. Keep it concise and actionable. Cover the
         selected technical route, module ownership, data and mutation boundaries, cross-feature
-        invariants, and important risks or fallback decisions. Do not write implementation code,
+        invariants, and important risks or fallback decisions. The template scaffold and public
+        component libraries are optional building blocks; the design need not use every supplied
+        module or component. Do not write implementation code,
         reproduce YAML/scenarios, prescribe acceptance-test steps or expected UI text, or turn
         architecture preferences into behavioral requirements. The requirements remain authoritative.
         The document will be visible to every later test, implementation, and review agent.
@@ -448,6 +450,9 @@ def _test_developer_instructions(skills_dir: Path, *, implementation_snapshot: b
         contain at least one direct Playwright `test(...)` case. It may contain as many test cases
         as the matching scenario needs, but must not cover scenarios assigned to other files. Do
         not use focused, skipped, expected-failure, parameterized, generated, or placeholder cases.
+        The template scaffold and public component libraries are optional building blocks; tests
+        need not use every supplied module or component. Required Playwright and runner contracts
+        still apply.
         {snapshot_description}
         The live application, original Git objects, and raw requirements YAML remain inaccessible.
         Do not run the application or treat snapshot behavior as the acceptance oracle;
@@ -500,6 +505,8 @@ def _implement_developer_instructions(skills_dir: Path) -> str:
         logic, database helpers, API helpers, and shared UI components over creating parallel
         versions. If an existing piece cannot satisfy the leaf's requirements, adapt or replace it
         as needed; never force reuse at the expense of correctness.
+        The template scaffold and public component libraries are optional building blocks;
+        you do not need to use every supplied module or component.
 
         {_shared_developer_instructions(skills_dir)}
 

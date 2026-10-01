@@ -2,6 +2,9 @@
 
 **适用范围：通用脚手架，不针对任何具体任务。** This guide is task-agnostic. It does not define a page, data model, API, business rule, or expected behavior for any particular application or benchmark. The supplied requirements remain the sole authority for application behavior.
 
+The scaffold and public component libraries are optional building blocks. Prefer suitable existing
+pieces, but no task must use every supplied module or component.
+
 ## Module Boundaries
 
 - `backend/src/app.js` assembles middleware, route registration, and frontend hosting. Keep feature-specific request handling in `backend/src/routes/` rather than expanding the entrypoint.
@@ -21,6 +24,8 @@ These directories are extension points, not a prescribed business model. Create 
 ## Reusable Libraries and UI
 
 - Prefer existing general-purpose packages and the supplied UI primitives when they fit the required behavior. A package is an implementation aid, not evidence that an acceptance requirement is satisfied.
+- Optional UI wrappers live in `frontend/src/components/`; optional keyboard shortcuts are in `frontend/src/hooks/`. Use only the pieces a requirement actually needs. The `radix-ui`, `react-data-grid`, and `papaparse` dependencies are public packages, not prebuilt application behavior.
+- Optional database migrations are in `backend/src/database/migrations.js`; the starter registers no application-specific migrations.
 - Check keyboard behavior, accessible names and roles, error states, and persistence against the supplied requirements before adopting a UI package. Use a small adapter or another implementation when a package's defaults conflict with those requirements.
 - Keep reusable components free of application-specific names, fixture values, workflows, and assumptions.
 
