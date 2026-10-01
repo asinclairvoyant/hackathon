@@ -809,6 +809,11 @@ def _test_prompt(
         `test(...)` cases covering only its matching scenario's GIVEN/WHEN/THEN behavior. Split a
         scenario into multiple test cases whenever useful. Use accessible roles and names from the
         requirement instead of implementation-specific selectors.
+        Playwright getByLabel() defaults to exact: false and then matches case-insensitive
+        substrings. Before using a label locator, check whether one possible control label is
+        contained in another, ignoring case (for example, Email and Confirm email). A partial
+        match can select both controls and fail in strict mode. For a known, specific control
+        label, use getByLabel('...', {{ exact: true }}) to target that control unambiguously.
 
         {snapshot_guidance} You cannot access the live implementation or raw requirement files.
         Build acceptance expectations from the supplied requirement context, not from snapshot
