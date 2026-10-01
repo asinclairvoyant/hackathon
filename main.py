@@ -443,6 +443,11 @@ def _test_developer_instructions(skills_dir: Path, *, implementation_snapshot: b
         come from the supplied leaf and ancestor/dependency YAML, never from architecture choices
         or future capabilities mentioned in the design. Tests must express the supplied scenarios
         faithfully, not merely inspect that source files or strings exist.
+        When preparing GIVEN state or writing any other test step, avoid relying on behavior not
+        defined by this leaf or its supplied ancestor/dependency context, even if the snapshot
+        implementation offers it: that implementation may be wrong. If an undefined behavior is
+        unavoidable, use it only as narrowly as needed and do not turn it into an extra acceptance
+        assertion. Do not skip the scenario; a later test reviewer can correct such a dependency.
 
         {_shared_developer_instructions(skills_dir)}
 
@@ -2115,8 +2120,24 @@ def _run_scenario_tests(
             wrapper.unlink(missing_ok=True)
 
 
+def _regression_failure_notice(test_report: str) -> str:
+    if not re.search(r"(?:^|\n)(?:- )?GATE: (?:local|global)-regression\b", test_report):
+        return ""
+    return (
+        "REGRESSION TEST WARNING: Earlier-leaf tests were written without knowing the contracts "
+        "or implementations of later requirements. An old test may therefore assert behavior "
+        "its own requirement never defined. A regression failure does not by itself prove either "
+        "the product or the test is wrong. If you have concrete evidence that a specific old test "
+        "is wrong, feel free to call request_test_review(reason, evidence). In the reason, explicitly "
+        "name that test's node ID and scenario ID as node=<ID> scenario=<ID>, and explain why its "
+        "setup or assertion is unsupported or conflicts with a later contract. The reviewer can "
+        "inspect the earlier requirement; do not edit the test yourself."
+    )
+
+
 def _repair_prompt(test_report: str, test_specs: list[ScenarioTestSpec]) -> str:
     protected = ", ".join(sorted(_scenario_artifact_paths(test_specs)))
+    regression_notice = _regression_failure_notice(test_report)
     return textwrap.dedent(
         f"""
         The runner independently executed the scenario tests and they did not all pass.
@@ -2125,7 +2146,9 @@ def _repair_prompt(test_report: str, test_specs: list[ScenarioTestSpec]) -> str:
         {test_report}
         ```
 
-        Diagnose and fix product implementation only. The protected tests are: {protected}
+        {regression_notice}
+
+        Diagnose the failure and fix product implementation when needed. The protected tests are: {protected}
         {_implementation_test_policy()}
         Do not edit tests or seed files and do not commit. Direct Playwright runs do not inject
         custom seed files; the runner will verify those cases with the correct seed.
@@ -2149,6 +2172,7 @@ def _post_review_repair_prompt(
         f"The runner's most recent failure report was:\n```text\n{test_report}\n```"
         if test_report else ""
     )
+    regression_notice = _regression_failure_notice(test_report)
     return textwrap.dedent(
         f"""
         An independent test-review agent has now assessed the current leaf tests, either at your
@@ -2163,6 +2187,8 @@ def _post_review_repair_prompt(
         ```
 
         {failure_section}
+
+        {regression_notice}
 
         Re-read the current tests and optional seed files on disk and fix product implementation
         until every case passes. Previously completed leaves whose test or seed files were changed
