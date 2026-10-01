@@ -62,6 +62,9 @@ def enforce_landlock(workspace: Path, dependency_roots: list[Path]) -> None:
     try:
         for root in ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/ms-playwright"):
             grant(Path(root), read)
+        # The local runner installs Python SDK packages here. On runners that
+        # install them elsewhere, the absent path is ignored by grant().
+        grant(Path("/tmp/arcbench-agent-deps"), read)
         grant(workspace, handled)
         grant(Path("/dev"), handled)
         # Chromium's child processes need their own dynamic /proc entries.
