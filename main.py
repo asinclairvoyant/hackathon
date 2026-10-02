@@ -259,33 +259,6 @@ def platform_template_state(output_dir: Path, *, bundled_template_dir: Path | No
     return "existing"
 
 
-def _require_existing_platform_git_history(output_dir: Path) -> str:
-    metadata = output_dir / ".git"
-    if metadata.is_symlink() or not (metadata.is_dir() or metadata.is_file()):
-        raise RuntimeError(
-            "Existing platform template has no .git metadata; refusing to continue without Git history"
-        )
-    toplevel = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"], cwd=output_dir,
-        capture_output=True, text=True,
-    )
-    if toplevel.returncode != 0 or Path(toplevel.stdout.strip()).resolve() != output_dir.resolve():
-        raise RuntimeError(
-            "Existing platform template is not the root of a readable Git repository; "
-            "refusing to continue without its own Git history"
-        )
-    head = subprocess.run(
-        ["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=output_dir,
-        capture_output=True, text=True,
-    )
-    if head.returncode != 0 or not re.fullmatch(r"[0-9a-fA-F]{40,64}", head.stdout.strip()):
-        raise RuntimeError(
-            "Existing platform template has no readable Git commit; "
-            "refusing to continue without Git history"
-        )
-    return head.stdout.strip()
-
-
 def copy_template_contents(template_dir: Path, output_dir: Path) -> str:
     """Copy the bundled scaffold only when no implemented platform is present."""
     if not template_dir.is_dir():
@@ -298,8 +271,8 @@ def copy_template_contents(template_dir: Path, output_dir: Path) -> str:
             "platform_state=existing bundled_copy=skipped",
             flush=True,
         )
-        head = _require_existing_platform_git_history(output_dir)
-        print(f"[codex][TEMPLATE-STATUS] existing_git_history=verified head={head[:12]}", flush=True)
+        print("[codex][TEMPLATE-STATUS] Git history is optional; checkpoint setup will "
+              "reuse an existing repo or initialize a new baseline", flush=True)
         return state
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1428,9 +1401,9 @@ def _run_checkpoint(
 
 
 def _prepare_checkpoint_repo(output_dir: Path, skills_dir: Path) -> None:
-    # A newly assembled target gets a clean baseline commit. Existing evolution
-    # repositories retain their history; ensure-repo only refreshes identity and
-    # the managed ignore rules without swallowing pending work into an "init" commit.
+    # A new or exported target without Git history gets a baseline commit from
+    # its existing files. Repositories with a HEAD retain their history and
+    # pending work; ensure-repo only refreshes identity and managed ignore rules.
     existing_repo_has_head = False
     if (output_dir / ".git").exists():
         completed = subprocess.run(
@@ -1449,6 +1422,11 @@ def _prepare_checkpoint_repo(output_dir: Path, skills_dir: Path) -> None:
         "ensure-repo",
         no_initial_commit=existing_repo_has_head,
     )
+    head = _head(output_dir, skills_dir)
+    if head is None:
+        raise RuntimeError("Checkpoint setup did not create or preserve a Git HEAD")
+    print(f"[codex][checkpoint] git_history={'preserved' if existing_repo_has_head else 'initialized'} "
+          f"head={head[:12]}", flush=True)
 
 
 def _git_handoff(output_dir: Path, *, revision: str | None = None) -> str:

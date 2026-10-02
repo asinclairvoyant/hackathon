@@ -126,10 +126,18 @@ class TemplateCopyTests(unittest.TestCase):
             self.assertEqual(state, 'existing')
             self.assertIn('平台 template：已有内容，未覆盖', log.getvalue())
             self.assertIn('platform_state=existing bundled_copy=skipped', log.getvalue())
-            self.assertIn('existing_git_history=verified', log.getvalue())
+            self.assertIn('Git history is optional', log.getvalue())
             self.assertEqual((output / 'frontend/src/App.tsx').read_text(), 'origin app')
             self.assertEqual((output / 'frontend/src/pages/Feature.tsx').read_text(), 'implemented REQ-1/2')
             self.assertFalse((output / 'ARCHITECTURE.md').exists())
+            original_head = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=output, check=True,
+                                           capture_output=True, text=True).stdout.strip()
+            with patch('sys.stdout', new_callable=io.StringIO) as checkpoint_log:
+                main._prepare_checkpoint_repo(output, Path(main.__file__).parent / 'skills')
+            preserved_head = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=output, check=True,
+                                            capture_output=True, text=True).stdout.strip()
+            self.assertEqual(preserved_head, original_head)
+            self.assertIn('git_history=preserved', checkpoint_log.getvalue())
 
     def test_modified_origin_source_is_existing_platform_even_without_new_files(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -212,7 +220,7 @@ class TemplateCopyTests(unittest.TestCase):
             self.assertIn('<button>Save</button>', (output / 'frontend/src/pages/HomePage.tsx').read_text())
             self.assertEqual((output / 'frontend/src/App.tsx').read_text(), '<Routes><Route path="/" element={<HomePage />} /></Routes>\n')
 
-    def test_implemented_platform_without_git_history_fails_before_any_copy(self):
+    def test_implemented_platform_without_git_history_gets_new_baseline(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             template = root / 'template'
@@ -222,12 +230,21 @@ class TemplateCopyTests(unittest.TestCase):
             (template / 'frontend/src/App.tsx').write_text('bundled app')
             (output / 'frontend/src/App.tsx').write_text('implemented app')
 
-            with self.assertRaisesRegex(RuntimeError, 'no .git metadata'):
-                main.copy_template_contents(template, output)
+            self.assertEqual(main.copy_template_contents(template, output), 'existing')
+            self.assertFalse((output / '.git').exists())
+            with patch('sys.stdout', new_callable=io.StringIO) as log:
+                main._prepare_checkpoint_repo(output, Path(main.__file__).parent / 'skills')
 
             self.assertEqual((output / 'frontend/src/App.tsx').read_text(), 'implemented app')
+            self.assertIn('git_history=initialized', log.getvalue())
+            head = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=output, check=True,
+                                  capture_output=True, text=True).stdout.strip()
+            self.assertTrue(head)
+            committed = subprocess.run(['git', 'show', 'HEAD:frontend/src/App.tsx'], cwd=output,
+                                       check=True, capture_output=True, text=True).stdout
+            self.assertEqual(committed, 'implemented app')
 
-    def test_implemented_platform_with_unborn_git_repo_fails(self):
+    def test_implemented_platform_with_unborn_git_repo_gets_baseline(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             template = root / 'template'
@@ -238,8 +255,12 @@ class TemplateCopyTests(unittest.TestCase):
             (output / 'frontend/src/App.tsx').write_text('implemented app')
             subprocess.run(["git", "init", "-q"], cwd=output, check=True)
 
-            with self.assertRaisesRegex(RuntimeError, 'no readable Git commit'):
-                main.copy_template_contents(template, output)
+            self.assertEqual(main.copy_template_contents(template, output), 'existing')
+            main._prepare_checkpoint_repo(output, Path(main.__file__).parent / 'skills')
+            head = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=output, check=True,
+                                  capture_output=True, text=True).stdout.strip()
+            self.assertTrue(head)
+            self.assertEqual((output / 'frontend/src/App.tsx').read_text(), 'implemented app')
 
 
 class DesignPhaseTests(unittest.TestCase):
