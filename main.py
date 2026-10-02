@@ -31,7 +31,8 @@ PROTECTED_TEST_INFRASTRUCTURE_FILES = (
     "backend/src/database/prepare_e2e.js",
     "backend/src/database/test_harness.js",
 )
-DESIGN_DOCUMENT_MAX_CHARS = 7_000
+DESIGN_PROMPT_CHARS_PER_TOP_LEVEL = 3_000
+DESIGN_MAX_CHARS_PER_TOP_LEVEL = 4_000
 SEED_DIRECTORY = "backend/test-e2e/seeds"
 SEED_DECLARATION = re.compile(r"(?m)^[ \t]*//[ \t]*ARC_BENCH_SEED:[ \t]*(\S+)[ \t]*$")
 SEED_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.json\Z")
@@ -474,6 +475,20 @@ def _stage_design_document(modules: list[RequirementModule]) -> str:
     return f"docs/architecture-{'-'.join(str(number) for number in sorted(numbers))}.md"
 
 
+def _design_document_limits(requirements_dir: Path) -> tuple[int, int, int]:
+    """Count only the current YAML's direct ROOT children, never its leaf nodes."""
+    requirements_path = requirements_dir / "requirements.yaml"
+    payload = yaml.safe_load(requirements_path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or str(payload.get("id") or "").strip() != "ROOT":
+        raise ValueError("requirements.yaml must contain a ROOT mapping")
+    children = payload.get("children")
+    if not isinstance(children, list) or not children or not all(isinstance(child, dict) for child in children):
+        raise ValueError("ROOT must contain at least one child requirement mapping")
+    count = len(children)
+    return (count, count * DESIGN_PROMPT_CHARS_PER_TOP_LEVEL,
+            count * DESIGN_MAX_CHARS_PER_TOP_LEVEL)
+
+
 def _codex_config(CodexConfig: Any) -> Any:
     env = os.environ.copy()
     overrides: list[str] = []
@@ -530,7 +545,10 @@ def _shared_developer_instructions(skills_dir: Path) -> str:
     ).strip()
 
 
-def _design_developer_instructions(document_path: str = DESIGN_DOCUMENT) -> str:
+def _design_developer_instructions(
+    document_path: str = DESIGN_DOCUMENT,
+    prompt_limit: int = DESIGN_PROMPT_CHARS_PER_TOP_LEVEL,
+) -> str:
     return textwrap.dedent(
         f"""
         You are the architecture design agent for this ARC-Bench run. Before any remaining leaf
@@ -550,7 +568,7 @@ def _design_developer_instructions(document_path: str = DESIGN_DOCUMENT) -> str:
 
         Your only persistent change is {document_path}. Do not change application source,
         configuration, dependencies, tests, fixtures, or any other file. Do not create a commit;
-        the runner validates and commits the document. Keep the document at or below 5,000
+        the runner validates and commits the document. Keep the document at or below {prompt_limit:,}
         characters. Do not pad a simpler design to meet the limit. Cover the selected technical route,
         module ownership, data and mutation boundaries, cross-feature
         invariants, and important risks or fallback decisions. Reuse the starter's general-purpose
@@ -565,14 +583,17 @@ def _design_developer_instructions(document_path: str = DESIGN_DOCUMENT) -> str:
     ).strip()
 
 
-def _design_prompt(document_path: str = DESIGN_DOCUMENT) -> str:
+def _design_prompt(
+    document_path: str = DESIGN_DOCUMENT,
+    prompt_limit: int = DESIGN_PROMPT_CHARS_PER_TOP_LEVEL,
+) -> str:
     return textwrap.dedent(
         f"""
         Inspect ./requirements.yaml and the existing application. Read README.md and
         ARCHITECTURE.md when present; an already implemented platform need not contain
         the bundled scaffold's guidance files. Check docs/ for design documents from earlier
         stages and read them if present. Do not change them. Then write this stage's design at
-        {document_path}. Limit it to 5,000 characters. A shorter complete design is better than
+        {document_path}. Limit it to {prompt_limit:,} characters. A shorter complete design is better than
         filler. Include a
         concrete technical route, module/interface boundaries, state ownership and persistence
         rules, cross-feature contracts and their requirement IDs, exceptions or negative
@@ -597,19 +618,26 @@ def _design_prompt(document_path: str = DESIGN_DOCUMENT) -> str:
     ).strip()
 
 
-def _validate_design_document(workspace: Path, document_path: str = DESIGN_DOCUMENT) -> str:
+def _validate_design_document(
+    workspace: Path,
+    document_path: str = DESIGN_DOCUMENT,
+    max_chars: int = DESIGN_MAX_CHARS_PER_TOP_LEVEL,
+) -> str:
     target = workspace / document_path
     if target.is_symlink() or not target.is_file():
         raise RuntimeError(f"Design agent did not create a regular {document_path}")
     content = target.read_text(encoding="utf-8").strip()
-    if not 100 <= len(content) <= DESIGN_DOCUMENT_MAX_CHARS:
+    if not 100 <= len(content) <= max_chars:
         raise RuntimeError(
-            f"Design document must contain 100-{DESIGN_DOCUMENT_MAX_CHARS} characters, got {len(content)}"
+            f"Design document must contain 100-{max_chars} characters, got {len(content)}"
         )
     return content
 
 
-def _design_review_developer_instructions(document_path: str = DESIGN_DOCUMENT) -> str:
+def _design_review_developer_instructions(
+    document_path: str = DESIGN_DOCUMENT,
+    prompt_limit: int = DESIGN_PROMPT_CHARS_PER_TOP_LEVEL,
+) -> str:
     return textwrap.dedent(
         f"""
         You are an independent design-review agent. The design agent has drafted
@@ -625,7 +653,7 @@ def _design_review_developer_instructions(document_path: str = DESIGN_DOCUMENT) 
         the design. Internal implementation choices are allowed when they do not impose new
         user-facing behavior. If a claim contradicts requirements, invents a required behavior,
         or omits a critical cross-feature constraint, correct the document yourself. Preserve useful
-        detail, and keep the document at or below 5,000 characters.
+        detail, and keep the document at or below {prompt_limit:,} characters.
         Do not pad it merely to meet the target. The YAML is authoritative. Your only permitted
         file change is {document_path}; do not change the YAML, application code, tests, template guidance,
         configuration, or dependencies. Do not create a commit; the runner validates and commits
@@ -1470,6 +1498,9 @@ def _run_design_review_phase(
     requirements_dir: Path, output_dir: Path, model: str | None,
     document_path: str = DESIGN_DOCUMENT,
 ) -> str:
+    top_level_count, prompt_limit, max_chars = _design_document_limits(requirements_dir)
+    print(f"[codex][design-budget] role=design-review top_level_nodes={top_level_count} "
+          f"prompt_limit={prompt_limit} validation_limit={max_chars}", flush=True)
     _set_failure_context(stage="design_review_workspace", phase="design-review")
     workspace = prepare_agent_workspace(
         output_dir, requirements_dir, "design-review", {document_path},
@@ -1478,14 +1509,14 @@ def _run_design_review_phase(
     if not source_yaml.is_file():
         raise FileNotFoundError(f"requirements.yaml not found: {source_yaml}")
     shutil.copy2(source_yaml, workspace / "requirements.yaml")
-    _validate_design_document(workspace, document_path)
+    _validate_design_document(workspace, document_path, max_chars)
     initial_document = (workspace / document_path).read_bytes()
     reviewer = None
     try:
         _set_failure_context(stage="design_review_session_start", phase="design-review")
         reviewer = IsolatedAgent(
             workspace, output_dir, requirements_dir, "design-review", {document_path},
-            model, _design_review_developer_instructions(document_path),
+            model, _design_review_developer_instructions(document_path, prompt_limit),
         )
         prompt = _design_review_prompt(document_path)
         for turn in (1, 2):
@@ -1495,7 +1526,7 @@ def _run_design_review_phase(
                 if getattr(result, "error", None) is not None:
                     raise RuntimeError(f"Design reviewer failed: {result.error}")
                 _set_failure_context(stage="design_review_validation", phase="design-review")
-                content = _validate_design_document(workspace, document_path)
+                content = _validate_design_document(workspace, document_path, max_chars)
                 verdict = _validate_design_review_response(
                     getattr(result, "final_response", None),
                     changed=(workspace / document_path).read_bytes() != initial_document,
@@ -1530,6 +1561,9 @@ def _run_design_phase(
     requirements_dir: Path, output_dir: Path, model: str | None,
     document_path: str = DESIGN_DOCUMENT,
 ) -> None:
+    top_level_count, prompt_limit, max_chars = _design_document_limits(requirements_dir)
+    print(f"[codex][design-budget] role=design top_level_nodes={top_level_count} "
+          f"prompt_limit={prompt_limit} validation_limit={max_chars}", flush=True)
     _set_failure_context(stage="design_workspace", phase="design")
     workspace = prepare_agent_workspace(
         output_dir, requirements_dir, "design", {document_path},
@@ -1543,9 +1577,9 @@ def _run_design_phase(
         _set_failure_context(stage="design_agent_session_start", phase="design")
         agent = IsolatedAgent(
             workspace, output_dir, requirements_dir, "design", {document_path},
-            model, _design_developer_instructions(document_path),
+            model, _design_developer_instructions(document_path, prompt_limit),
         )
-        prompt = _design_prompt(document_path)
+        prompt = _design_prompt(document_path, prompt_limit)
         for turn in (1, 2):
             _set_failure_context(stage="design_agent_run", phase="design")
             try:
@@ -1553,7 +1587,7 @@ def _run_design_phase(
                 if getattr(result, "error", None) is not None:
                     raise RuntimeError(f"Design agent failed: {result.error}")
                 _set_failure_context(stage="design_document_validation", phase="design")
-                content = _validate_design_document(workspace, document_path)
+                content = _validate_design_document(workspace, document_path, max_chars)
                 agent.sync_changes()
                 break
             except Exception as error:

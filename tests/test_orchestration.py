@@ -274,10 +274,39 @@ class DesignPhaseTests(unittest.TestCase):
         self.assertIn("Read leaf descriptions without their", prompt)
         self.assertIn("Read the exact scenario steps only", prompt)
         self.assertIn("Loading the entire YAML internally with PyYAML is fine", prompt)
-        self.assertIn("5,000 characters", prompt)
-        self.assertRegex(main._design_developer_instructions(), r"5,000\s+characters")
-        self.assertRegex(main._design_review_developer_instructions(), r"5,000\s+characters")
+        self.assertIn("3,000 characters", prompt)
+        self.assertRegex(main._design_developer_instructions(), r"3,000\s+characters")
+        self.assertRegex(main._design_review_developer_instructions(), r"3,000\s+characters")
         self.assertIn("check docs/", prompt.lower())
+
+    def test_design_budget_counts_current_yaml_top_level_nodes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            requirements = root / "requirements"
+            requirements.mkdir()
+            target = root / main.DESIGN_DOCUMENT
+            target.parent.mkdir()
+            for count, prompt_limit, max_chars in ((2, 6_000, 8_000), (5, 15_000, 20_000)):
+                (requirements / "requirements.yaml").write_text(yaml.safe_dump({
+                    "id": "ROOT",
+                    "children": [
+                        {"id": f"REQ-{index}", "children": [{"id": f"REQ-{index}-1"}]}
+                        for index in range(1, count + 1)
+                    ],
+                }))
+                self.assertEqual(main._design_document_limits(requirements),
+                                 (count, prompt_limit, max_chars))
+                for prompt in (
+                    main._design_prompt(prompt_limit=prompt_limit),
+                    main._design_developer_instructions(prompt_limit=prompt_limit),
+                    main._design_review_developer_instructions(prompt_limit=prompt_limit),
+                ):
+                    self.assertRegex(prompt, rf"{prompt_limit:,}\s+characters")
+                target.write_text("x" * max_chars)
+                self.assertEqual(len(main._validate_design_document(root, max_chars=max_chars)), max_chars)
+                target.write_text("x" * (max_chars + 1))
+                with self.assertRaisesRegex(RuntimeError, f"100-{max_chars}"):
+                    main._validate_design_document(root, max_chars=max_chars)
 
     def test_role_prompts_do_not_require_using_every_template_component(self):
         instructions = (
@@ -400,7 +429,9 @@ class DesignPhaseTests(unittest.TestCase):
             output, requirements = root / "output", root / "requirements"
             output.mkdir()
             requirements.mkdir()
-            (requirements / "requirements.yaml").write_text("id: ROOT\n")
+            (requirements / "requirements.yaml").write_text(
+                "id: ROOT\nchildren:\n- id: REQ-1\n"
+            )
             (output / "README.md").write_text("starter")
             for command in (
                 ["git", "init", "-q"],
@@ -448,10 +479,10 @@ class DesignPhaseTests(unittest.TestCase):
                 main._validate_design_document(root)
             target = root / main.DESIGN_DOCUMENT
             target.parent.mkdir(parents=True)
-            target.write_text("x" * 7_000)
-            self.assertEqual(len(main._validate_design_document(root)), 7_000)
-            target.write_text("x" * 7_001)
-            with self.assertRaisesRegex(RuntimeError, "100-7000"):
+            target.write_text("x" * 4_000)
+            self.assertEqual(len(main._validate_design_document(root)), 4_000)
+            target.write_text("x" * 4_001)
+            with self.assertRaisesRegex(RuntimeError, "100-4000"):
                 main._validate_design_document(root)
 
     def test_design_agent_is_document_only_and_implement_cannot_edit_it(self):
