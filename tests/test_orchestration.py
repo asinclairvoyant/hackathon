@@ -458,6 +458,150 @@ class DesignPhaseTests(unittest.TestCase):
             agent._changed_files({**agent.baseline, "README.md": "revised"})
 
 
+class FinalReviewTests(unittest.TestCase):
+    def test_final_review_includes_existing_prior_stage_tests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            previous = root / "backend/test-e2e/requirements/req_1/scenario_001.spec.js"
+            previous.parent.mkdir(parents=True)
+            previous.write_text("test('prior', () => {});\n")
+            specs = main._final_review_test_specs(root, [leaf("REQ-3")])
+            self.assertIn(previous.relative_to(root).as_posix(), {spec.test_file for spec in specs})
+            self.assertIn(main._scenario_test_specs(leaf("REQ-3"))[0].test_file,
+                          {spec.test_file for spec in specs})
+
+    def test_final_review_scope_allows_product_and_added_tests_but_protects_contracts(self):
+        agent = object.__new__(IsolatedAgent)
+        agent.role = "final-review"
+        agent.baseline = {
+            "backend/src/app.js": "old", "backend/test-e2e/seeds/old.json": "old",
+            "backend/test-e2e/requirements/req_1/scenario_001.spec.js": "old",
+            "docs/architecture.md": "old", "requirements.yaml": "old",
+        }
+        current = {**agent.baseline, "backend/src/app.js": "new",
+                   "backend/test-e2e/requirements/req_1/scenario_001.spec.js": "new",
+                   "backend/test-e2e/seeds/new.json": "new"}
+        self.assertEqual(agent._changed_files(current), {
+            "backend/src/app.js", "backend/test-e2e/requirements/req_1/scenario_001.spec.js",
+            "backend/test-e2e/seeds/new.json",
+        })
+        for protected in ("requirements.yaml", "docs/architecture.md",
+                          "backend/test-e2e/seeds/old.json", "backend/playwright.config.js"):
+            with self.subTest(protected=protected), self.assertRaisesRegex(RuntimeError, "outside implementation/test scope"):
+                agent._changed_files({**agent.baseline, protected: "changed"})
+
+    def test_final_review_failure_does_not_block_official_tests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            requirements = root / "requirements"
+            output = root / "output"
+            workspace = root / "workspace"
+            requirements.mkdir()
+            output.mkdir()
+            workspace.mkdir()
+            (requirements / "requirements.yaml").write_text("id: ROOT\n")
+
+            class BrokenAgent:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def run(self, *args, **kwargs):
+                    return SimpleNamespace(error=RuntimeError("provider unavailable"))
+
+                def close(self):
+                    pass
+
+            with patch.object(main, "prepare_agent_workspace", return_value=workspace), \
+                 patch.object(main, "IsolatedAgent", BrokenAgent), \
+                 patch("sys.stderr", new_callable=io.StringIO) as log:
+                self.assertIsNone(main._run_final_review_phase(
+                    requirements, output, [leaf("REQ-1")], root, None,
+                ))
+            self.assertIn("continuing to official tests", log.getvalue())
+            self.assertIn("provider unavailable", log.getvalue())
+
+    def test_final_review_logs_issues_before_repair_and_commits_after_gate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            requirements = root / "requirements"
+            output = root / "output"
+            workspace = root / "workspace"
+            requirements.mkdir()
+            output.mkdir()
+            workspace.mkdir()
+            (requirements / "requirements.yaml").write_text("id: ROOT\n")
+            events = []
+
+            class ReviewAgent:
+                def __init__(self, *args, **kwargs):
+                    self.baseline = {}
+                    self.pending_snapshot = None
+                    self.authorize_commit = False
+                    self.commit_message = None
+
+                def run(self, prompt, *, sync=True):
+                    if not self.authorize_commit and self.pending_snapshot is None and not events:
+                        events.append("audit")
+                        self.pending_snapshot = self.baseline
+                        return SimpleNamespace(error=None, final_response="REQ-1 SCN-1: missing result")
+                    if self.authorize_commit:
+                        events.append("commit")
+                        self.commit_message = "Final review: verify current stage"
+                    else:
+                        events.append("repair")
+                    self.pending_snapshot = self.baseline
+                    return SimpleNamespace(error=None, final_response="done")
+
+                def retry_unpromoted_final_review_turn(self):
+                    self.pending_snapshot = None
+
+                def sync_changes(self):
+                    events.append("sync")
+
+                def close(self):
+                    pass
+
+            with patch.object(main, "prepare_agent_workspace", return_value=workspace), \
+                 patch.object(main, "IsolatedAgent", ReviewAgent), \
+                 patch.object(main, "_final_review_old_test_changes", return_value={}), \
+                 patch.object(main, "_validate_scenario_tests"), \
+                 patch.object(main, "_run_scenario_tests", side_effect=lambda *args: (events.append("gate") or True, "passed")), \
+                 patch.object(main, "_run_checkpoint", return_value={"committed": True, "head": "abc"}), \
+                 patch("sys.stdout", new_callable=io.StringIO) as log:
+                main._run_final_review_phase(requirements, output, [leaf("REQ-1")], root, None)
+            self.assertEqual(events, ["audit", "repair", "gate", "commit", "sync"])
+            self.assertLess(log.getvalue().index("[issues-before-fix]"), log.getvalue().index("[gate]"))
+
+    def test_final_review_logs_necessary_old_test_changes_but_not_additions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "workspace"
+            spec = main._scenario_test_specs(leaf("REQ-1"))[0]
+            original = root / spec.test_file
+            revised = workspace / spec.test_file
+            original.parent.mkdir(parents=True)
+            revised.parent.mkdir(parents=True)
+            original.write_text("test('old', () => { expect(true).toBe(true); });\n")
+            revised.write_text(original.read_text() + "test('new', () => {});\n")
+            self.assertEqual(main._final_review_old_test_changes(root, workspace, [spec]), {})
+            revised.write_text("test('old', () => { expect(false).toBe(true); });\n")
+            changes = main._final_review_old_test_changes(root, workspace, [spec])
+            self.assertIn("expect(false)", changes[spec.test_file])
+            with patch("sys.stdout", new_callable=io.StringIO) as log:
+                with self.assertRaisesRegex(RuntimeError, "without a per-file"):
+                    main._log_final_review_old_test_changes(changes, "done", 1)
+            self.assertIn("MISSING NECESSITY", log.getvalue())
+            response = (
+                f"OLD_TEST_CHANGE: {spec.test_file} | corrected an invented assertion | "
+                "REQ-1 scenario flow says the opposite\n"
+            )
+            with patch("sys.stdout", new_callable=io.StringIO) as log:
+                main._log_final_review_old_test_changes(changes, response, 2)
+            self.assertIn("[OLD TEST MODIFIED]", log.getvalue())
+            self.assertIn("WHY NECESSARY: REQ-1 scenario flow", log.getvalue())
+            self.assertIn("ACTUAL DIFF:", log.getvalue())
+
+
 class DependencySetupTests(unittest.TestCase):
     def setup_project(self, directory):
         root = Path(directory)

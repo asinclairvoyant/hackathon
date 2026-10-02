@@ -482,7 +482,36 @@ class IsolatedAgent:
             )
             if changed_designs:
                 raise RuntimeError(f"Implementation agent modified read-only design document: {changed_designs}")
+        elif self.role == "final-review":
+            def permitted(path: str) -> bool:
+                if path == "requirements.yaml" or path.startswith("requirements/"):
+                    return False
+                if path.startswith((".arc/", ".codex/", ".runtime/", "docs/")):
+                    return False
+                if path in {".gitignore", "AGENTS.md", "ARCHITECTURE.md", "README.md"}:
+                    return False
+                if path.startswith("backend/test-e2e/seeds/"):
+                    return path.endswith(".json") and path not in self.baseline and path in current
+                if path.startswith("backend/test-e2e/"):
+                    return (path.startswith("backend/test-e2e/requirements/")
+                            and path.endswith(".spec.js") and path in current)
+                if path.startswith("backend/"):
+                    return path not in {
+                        "backend/playwright.config.js",
+                        "backend/src/database/prepare_e2e.js",
+                        "backend/src/database/test_harness.js",
+                    } and not path.startswith("backend/node_modules/")
+                return path.startswith("frontend/") and not path.startswith("frontend/node_modules/")
+
+            unexpected = sorted(path for path in changed if not permitted(path))
+            if unexpected:
+                raise RuntimeError(f"Final-review agent modified files outside implementation/test scope: {unexpected}")
         return changed
+
+    def retry_unpromoted_final_review_turn(self) -> None:
+        if self.role != "final-review":
+            raise RuntimeError("Only final-review agents may retry an unpromoted turn")
+        self.pending_snapshot = None
 
     def retry_unpromoted_design_turn(self) -> None:
         if self.role not in {"design", "design-review"}:

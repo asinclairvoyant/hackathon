@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import difflib
 import hashlib
 import json
 import os
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import textwrap
 import time
+import traceback
 import urllib.request
 from contextlib import ExitStack
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -2781,6 +2783,220 @@ def _run_requirement_gates(
     return all_passed, _bounded_test_report(reports)
 
 
+def _final_review_instructions(skills_dir: Path) -> str:
+    return textwrap.dedent(
+        f"""
+        You are the final review agent for the current requirement stage. You can inspect the
+        entire application, all generated tests and fixtures, Git history, earlier designs,
+        and the complete original YAML for THIS stage at ./requirements.yaml. The YAML is
+        authoritative; read it selectively with tools instead of dumping it all at once.
+        Audit every current-stage requirement and scenario against observable implementation.
+
+        Your first turn is strictly read-only. Report concrete gaps with node/scenario IDs,
+        or say explicitly that you found none. The runner logs that report before allowing
+        any change. In later turns, you may repair implementation and ADD acceptance test
+        cases inside the existing one-file-per-scenario .spec.js files. Avoid changing any
+        existing test except when it is truly necessary to correct a concrete conflict with
+        the original YAML; adding new test lines does not count as changing an old test.
+        If you change an existing test, your repair-turn final response MUST include one line
+        per affected file, exactly:
+        OLD_TEST_CHANGE: <relative .spec.js path> | <what old behavior you changed> | <why necessary, citing node/scenario and available requirement evidence>
+        The runner will visibly log this explanation and the actual diff before testing.
+        You may add new JSON fixtures only if needed; existing fixtures are immutable.
+        Never weaken, remove, skip, or delete an existing test merely to make a gate pass.
+        Never edit requirements.yaml, any design document,
+        runner/Playwright infrastructure, skills, or other files outside product code and
+        scenario tests. The template scaffold and public libraries need not all be used.
+
+        Do not commit until the runner says its full current-stage test gate passed. The runner
+        uses each scenario test's declared JSON seed. After authorization, make exactly one
+        Git commit, changing no files during the commit turn. Read the checkpoint skill at
+        {skills_dir / 'arcbench-checkpoint' / 'SKILL.md'}; use its commit command when files
+        changed, or `git commit --allow-empty` if no repairs were needed. Report message/hash.
+        """
+    ).strip()
+
+
+def _final_review_old_test_changes(
+    output_dir: Path, workspace: Path, specs: list[ScenarioTestSpec],
+) -> dict[str, str]:
+    changed: dict[str, str] = {}
+    for spec in specs:
+        original = (output_dir / spec.test_file).read_text(encoding="utf-8").splitlines(keepends=True)
+        revised = (workspace / spec.test_file).read_text(encoding="utf-8").splitlines(keepends=True)
+        revised_lines = iter(revised)
+        if all(any(line == candidate for candidate in revised_lines) for line in original):
+            continue
+        changed[spec.test_file] = "".join(difflib.unified_diff(
+            original, revised, fromfile=f"original/{spec.test_file}",
+            tofile=f"final-review/{spec.test_file}", n=2,
+        ))
+    return changed
+
+
+def _log_final_review_old_test_changes(
+    changes: dict[str, str], response: str, attempt: int,
+) -> None:
+    if not changes:
+        return
+    explanations: dict[str, tuple[str, str]] = {}
+    for line in response.splitlines():
+        if not line.strip().startswith("OLD_TEST_CHANGE:"):
+            continue
+        fields = [field.strip() for field in line.strip().removeprefix("OLD_TEST_CHANGE:").split(" | ", 2)]
+        if len(fields) == 3 and all(fields):
+            explanations[fields[0]] = fields[1], fields[2]
+    missing = sorted(set(changes) - set(explanations))
+    for path, diff in changes.items():
+        what, why = explanations.get(path, ("MISSING AGENT EXPLANATION", "MISSING NECESSITY"))
+        print(f"[codex][final-review][OLD TEST MODIFIED] attempt={attempt} file={path}\n"
+              f"WHAT: {what}\nWHY NECESSARY: {why}\nACTUAL DIFF:\n{diff}", flush=True)
+    if missing:
+        raise RuntimeError(
+            "Final-review changed old tests without a per-file OLD_TEST_CHANGE explanation: "
+            f"{missing}"
+        )
+
+
+def _final_review_test_specs(
+    output_dir: Path, modules: list[RequirementModule],
+) -> list[ScenarioTestSpec]:
+    current = {
+        spec.test_file: spec
+        for module in modules for spec in _scenario_test_specs(module)
+    }
+    test_root = output_dir / "backend" / "test-e2e" / "requirements"
+    for path in sorted(test_root.rglob("*.spec.js")) if test_root.is_dir() else ():
+        relative = path.relative_to(output_dir).as_posix()
+        if relative not in current:
+            current[relative] = ScenarioTestSpec(path.stem, path.stem, relative)
+    return list(current.values())
+
+
+def _run_final_review_phase(
+    requirements_dir: Path,
+    output_dir: Path,
+    modules: list[RequirementModule],
+    skills_dir: Path,
+    model: str | None,
+) -> None:
+    """Best-effort final audit; errors are logged but never block official evaluation."""
+    if not modules:
+        return
+    print(f"[codex][final-review] START leaves={len(modules)}", flush=True)
+    reviewer: IsolatedAgent | None = None
+    try:
+        specs = _final_review_test_specs(output_dir, modules)
+        workspace = prepare_agent_workspace(output_dir, requirements_dir, "final-review", set())
+        source_yaml = requirements_dir / "requirements.yaml"
+        if not source_yaml.is_file():
+            raise FileNotFoundError(f"Current-stage requirements.yaml not found: {source_yaml}")
+        shutil.copy2(source_yaml, workspace / "requirements.yaml")
+        yaml_hash = hashlib.sha256((workspace / "requirements.yaml").read_bytes()).digest()
+        exclude = workspace / ".git" / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        existing_excludes = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
+        exclude.write_text(existing_excludes + "\n/requirements.yaml\n", encoding="utf-8")
+        reviewer = IsolatedAgent(
+            workspace, output_dir, requirements_dir, "final-review", set(), model,
+            _final_review_instructions(workspace / ".codex" / "skills"),
+        )
+        audit = reviewer.run(
+            "Read-only audit now. Compare this stage's original requirements.yaml, including "
+            "each scenario, with the current code and tests. Do not edit any file and do not "
+            "commit. Return a concise list of concrete gaps with node and scenario IDs, or "
+            "state explicitly that no gaps were found. Your response will be logged before "
+            "the repair turn begins.",
+            sync=False,
+        )
+        if getattr(audit, "error", None) is not None:
+            raise RuntimeError(f"Final-review audit failed: {audit.error}")
+        if hashlib.sha256((workspace / "requirements.yaml").read_bytes()).digest() != yaml_hash:
+            raise RuntimeError("Final-review agent modified the original requirements.yaml")
+        if reviewer.pending_snapshot != reviewer.baseline:
+            raise RuntimeError("Final-review agent changed files during its read-only audit")
+        issues = str(getattr(audit, "final_response", "") or "").strip()
+        if not issues:
+            raise RuntimeError("Final-review audit did not report findings or an explicit no-gap verdict")
+        print(f"[codex][final-review][issues-before-fix]\n{issues}", flush=True)
+        reviewer.retry_unpromoted_final_review_turn()
+
+        gate_report = ""
+        for attempt in range(1, 4):
+            prompt = (
+                "Repair the concrete gaps you reported, if any. Prefer implementation changes "
+                "and additive tests; change an old test only when necessary to correct a YAML "
+                "conflict. If you change any old test, end with OLD_TEST_CHANGE lines identifying "
+                "each file, what changed, and why necessary. Do not commit. The runner will run "
+                "every current-stage scenario test with its declared seed."
+                if attempt == 1 else
+                f"The full current-stage gate failed. Repair code or add valid tests; change "
+                f"an old test only when necessary and explain every such file in "
+                f"OLD_TEST_CHANGE lines. Do not commit. Gate report:\n{gate_report}"
+            )
+            result = reviewer.run(prompt, sync=False)
+            if getattr(result, "error", None) is not None:
+                raise RuntimeError(f"Final-review repair turn {attempt} failed: {result.error}")
+            if hashlib.sha256((workspace / "requirements.yaml").read_bytes()).digest() != yaml_hash:
+                raise RuntimeError("Final-review agent modified the original requirements.yaml")
+            old_test_changes = _final_review_old_test_changes(output_dir, workspace, specs)
+            _log_final_review_old_test_changes(
+                old_test_changes, str(getattr(result, "final_response", "") or ""), attempt,
+            )
+            for module in modules:
+                _validate_scenario_tests(workspace, module, _scenario_test_specs(module))
+            passed, gate_report = _run_scenario_tests(workspace, specs)
+            print(f"[codex][final-review][gate] attempt={attempt} passed={passed}\n{gate_report}", flush=True)
+            if passed:
+                break
+            reviewer.retry_unpromoted_final_review_turn()
+        else:
+            raise RuntimeError("Full current-stage test gate did not pass after three final-review turns")
+
+        verified_snapshot = reviewer.pending_snapshot
+        reviewer.retry_unpromoted_final_review_turn()
+        reviewer.authorize_commit = True
+        committed = reviewer.run(
+            "The runner's full current-stage test gate PASSED. Do not change any files. "
+            "Create exactly one Git commit now with message 'Final review: verify current stage'. "
+            "An empty commit is required if there were no changes. Report the commit hash.",
+            sync=False,
+        )
+        if getattr(committed, "error", None) is not None:
+            raise RuntimeError(f"Final-review commit failed: {committed.error}")
+        if reviewer.commit_message is None:
+            raise RuntimeError("Final-review agent did not create its authorized Git commit")
+        if hashlib.sha256((workspace / "requirements.yaml").read_bytes()).digest() != yaml_hash:
+            raise RuntimeError("Final-review agent modified the original requirements.yaml")
+        if reviewer.pending_snapshot != verified_snapshot:
+            raise RuntimeError("Final-review agent changed files after the passing test gate")
+        reviewer.sync_changes()
+        checkpoint = _run_checkpoint(
+            output_dir, skills_dir, "commit", message=reviewer.commit_message,
+        )
+        if not checkpoint.get("committed"):
+            empty = subprocess.run(
+                ["git", "commit", "--allow-empty", "-m", reviewer.commit_message],
+                cwd=output_dir, capture_output=True, text=True,
+            )
+            if empty.returncode != 0:
+                raise RuntimeError(f"Final-review empty checkpoint failed: {empty.stderr.strip()}")
+            checkpoint["head"] = _head(output_dir, skills_dir)
+        print(f"[codex][final-review] PASS commit={checkpoint.get('head')} "
+              f"message={reviewer.commit_message!r}", flush=True)
+    except Exception as error:
+        print(f"[codex][final-review] FAILED; continuing to official tests: "
+              f"{type(error).__name__}: {error}", file=sys.stderr, flush=True)
+        traceback.print_exc(file=sys.stderr)
+    finally:
+        if reviewer is not None:
+            try:
+                reviewer.close()
+            except Exception as error:
+                print(f"[codex][final-review] close warning: {type(error).__name__}: {error}",
+                      file=sys.stderr, flush=True)
+
+
 def _lockfile_matches_manifest(manifest: Path, lock: Path) -> bool:
     """Compare npm's root manifest records, before trusting an install stamp."""
     if not lock.is_file():
@@ -3448,6 +3664,9 @@ def implement_modules(
             )
             completed_modules.append(module)
             impact_files[module.node_id] = passed_product_files
+
+    _set_failure_context(stage="final_review", phase="final-review")
+    _run_final_review_phase(requirements_dir, output_dir, modules, skills_dir, model)
 
 
 def main() -> int:
