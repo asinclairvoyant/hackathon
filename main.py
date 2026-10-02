@@ -33,6 +33,24 @@ DESIGN_DOCUMENT_MAX_CHARS = 15_000
 SEED_DIRECTORY = "backend/test-e2e/seeds"
 SEED_DECLARATION = re.compile(r"(?m)^[ \t]*//[ \t]*ARC_BENCH_SEED:[ \t]*(\S+)[ \t]*$")
 SEED_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.json\Z")
+# Fingerprints of the platform's untouched agent-codex-based-origin/template
+# application sources. Requirements, generated files, and dependency installs
+# are deliberately excluded: they do not indicate an implemented application.
+PLATFORM_ORIGIN_SOURCE_SHA256 = {
+    "backend/src/app.js": "9843251c238c58e4f8bc267b6fc8bcefaaec8fb89428bdbb09ac2219d1337416",
+    "backend/src/database/db_runtime.js": "9e2d9eb5ca3029aea67cb977173e2f1180a8b78c26a713c11adb1f389243dfcd",
+    "backend/src/database/index.js": "074aabb3df591893981f63ae23dd74254ac8da89f53f0abdb9660c4588ef1ccb",
+    "backend/src/database/init_db.js": "6dcb013f0ca71d08b5cf4f9610691a9210500f00ceb65e147e5a792f7f3eb0d0",
+    "backend/src/database/prepare_e2e.js": "9768ec5e411f048d5b05fd901ff715aa8238584b8e3ce2cd631de2aa04c56943",
+    "backend/src/database/seed_db.js": "b837a81f3cd69a562fd90a177d3aad75e7c2c1fee5f10065ce207a5d90af0fbf",
+    "backend/src/database/test_harness.js": "d8c966b8ac800cd003034e855ab524504f2b0fda7c308b3a042f76eecf664e31",
+    "backend/src/index.js": "b7b4289b15a00d9a775edcde7e95c4edd1bcec5539161968f70a506d5646cf85",
+    "frontend/src/App.tsx": "09aad0c3c5f781ecbaca228f424f16cdbeaea4e62b1454ada14f285c504f775b",
+    "frontend/src/api/index.ts": "216553e0d520de07320ef39e20342cabc046ac6daa9f17cc25e089420f53c966",
+    "frontend/src/index.css": "944e6e12c0067a6767836a78ad6c4095b829f966b44f33bc95cfef1401ab3c10",
+    "frontend/src/main.tsx": "a7d69ba151f0a51ead216a2e95a97fe19a5b59b426a6ecb3ffbe0941b93c7a50",
+    "frontend/src/pages/HomePage.tsx": "7bea72d154f1a065993672a22a9f888837d1b4e14cc44a5cebf16cdbab071e9a",
+}
 
 
 def _implementation_test_policy() -> str:
@@ -158,10 +176,94 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def copy_template_contents(template_dir: Path, output_dir: Path) -> None:
-    """Overlay the bundled template onto the output directory, even if an app exists."""
+def _looks_like_origin_variant(source_files: dict[str, Path], bundled_template_dir: Path) -> bool:
+    """Accept small, structurally unchanged platform-origin variants only.
+
+    Size alone is unsafe: a partly implemented application can be smaller than
+    our bundled scaffold. These checks require the original source layout and
+    an unimplemented frontend/backend entry point as independent evidence.
+    """
+    if source_files.keys() != PLATFORM_ORIGIN_SOURCE_SHA256.keys():
+        return False
+    bundled_sources = (
+        bundled_template_dir / "backend/src",
+        bundled_template_dir / "frontend/src",
+    )
+    if any(not root.is_dir() for root in bundled_sources):
+        return False
+    platform_bytes = sum(path.stat().st_size for path in source_files.values())
+    bundled_bytes = sum(
+        path.stat().st_size for root in bundled_sources for path in root.rglob("*") if path.is_file()
+    )
+    if bundled_bytes == 0 or platform_bytes * 2 >= bundled_bytes:
+        return False
+
+    app = source_files["frontend/src/App.tsx"].read_text(encoding="utf-8")
+    home = source_files["frontend/src/pages/HomePage.tsx"].read_text(encoding="utf-8")
+    backend = source_files["backend/src/app.js"].read_text(encoding="utf-8")
+    if len(re.findall(r"<[A-Za-z][A-Za-z0-9]*\b", app)) != 3:
+        return False
+    if len(re.findall(r"<Route\b", app)) != 1 or not re.search(r"<Route\s+path=['\"]/['\"]", app):
+        return False
+    if "<HomePage" not in app:
+        return False
+    if len(re.findall(r"<[A-Za-z][A-Za-z0-9]*\b", home)) != 2:
+        return False
+    if not re.search(r"<main\b[\s\S]*<div\b[^>]*\/>[\s\S]*<\/main>", home):
+        return False
+    if re.search(r">\s*[^<\s][^<]*<", home):
+        return False
+    api_routes = re.findall(
+        r"\bapp\.(?:get|post|put|patch|delete|all|use)\s*\(\s*['\"](/api[^'\"]*)",
+        backend,
+    )
+    return api_routes == ["/api/health"]
+
+
+def platform_template_state(output_dir: Path, *, bundled_template_dir: Path | None = None) -> str:
+    """Distinguish an untouched platform origin from an implemented application.
+
+    A completed REQ-1/2 or REQ-3/4 application may retain the origin's entry
+    points, so directory existence and a few sentinel files are insufficient.
+    Unknown source is treated as an existing app to avoid destructive overlays.
+    """
+    source_files = {}
+    for root_name in ("backend/src", "frontend/src"):
+        root = output_dir / root_name
+        if not root.exists():
+            continue
+        if root.is_symlink() or not root.is_dir():
+            return "existing"
+        for path in root.rglob("*"):
+            if path.is_symlink():
+                return "existing"
+            if path.is_file():
+                source_files[path.relative_to(output_dir).as_posix()] = path
+    if not source_files:
+        return "missing"
+    if source_files.keys() == PLATFORM_ORIGIN_SOURCE_SHA256.keys() and all(
+        hashlib.sha256(path.read_bytes()).hexdigest() == PLATFORM_ORIGIN_SOURCE_SHA256[name]
+        for name, path in source_files.items()
+    ):
+        return "origin"
+    if bundled_template_dir is not None and _looks_like_origin_variant(source_files, bundled_template_dir):
+        return "origin-variant"
+    return "existing"
+
+
+def copy_template_contents(template_dir: Path, output_dir: Path) -> str:
+    """Copy the bundled scaffold only when no implemented platform is present."""
     if not template_dir.is_dir():
         raise FileNotFoundError(f"Starter template directory not found: {template_dir}")
+
+    state = platform_template_state(output_dir, bundled_template_dir=template_dir)
+    if state == "existing":
+        print(
+            "[codex][TEMPLATE-STATUS] ===== 平台 template：已有内容，未覆盖 ===== "
+            "platform_state=existing bundled_copy=skipped",
+            flush=True,
+        )
+        return state
 
     output_dir.mkdir(parents=True, exist_ok=True)
     for source in sorted(template_dir.iterdir()):
@@ -172,6 +274,12 @@ def copy_template_contents(template_dir: Path, output_dir: Path) -> None:
             shutil.copytree(source, destination, dirs_exist_ok=True)
         else:
             shutil.copy2(source, destination)
+    print(
+        "[codex][TEMPLATE-STATUS] ===== 平台 template：原始模板，已覆盖 ===== "
+        f"platform_state={state} bundled_copy=applied",
+        flush=True,
+    )
+    return state
 
 
 def copy_skills_to_output(skills_dir: Path, output_dir: Path) -> Path:
@@ -428,8 +536,10 @@ def _design_developer_instructions() -> str:
 def _design_prompt() -> str:
     return textwrap.dedent(
         f"""
-        Inspect ./requirements.yaml and the starter application, including README.md and
-        ARCHITECTURE.md, then write a global design document at {DESIGN_DOCUMENT}.
+        Inspect ./requirements.yaml and the existing application. Read README.md and
+        ARCHITECTURE.md when present; an already implemented platform need not contain
+        the bundled scaffold's guidance files. Then write a global design document at
+        {DESIGN_DOCUMENT}.
         Recommended length: 10,000-12,000 characters when the task's complexity justifies it;
         hard limit: 15,000 characters. A shorter complete design is better than filler. Include a
         concrete technical route, module/interface boundaries, state ownership and persistence
@@ -500,8 +610,9 @@ def _design_review_developer_instructions() -> str:
 def _design_review_prompt() -> str:
     return textwrap.dedent(
         f"""
-        Independently audit {DESIGN_DOCUMENT} against ./requirements.yaml and the starter's
-        README.md, ARCHITECTURE.md, and AGENTS.md. Read the files with your own tools. Check
+        Independently audit {DESIGN_DOCUMENT} against ./requirements.yaml and the existing
+        application's README.md, ARCHITECTURE.md, and AGENTS.md when present. Read the available
+        files with your own tools. Check
         every concrete assertion in the design, focusing on whether its generalizations have
         requirement exceptions. Correct any contradiction in {DESIGN_DOCUMENT} before reporting
         DESIGN_REVIEW: REVISED; otherwise report DESIGN_REVIEW: PASS. No other files may change.
@@ -847,8 +958,10 @@ def _module_prompt(
         ```
 
         Your first shell checks must be `git status --short` and `git log -5 --oneline`.
-        After those checks, read README.md, ARCHITECTURE.md, and AGENTS.md in the application workspace for
-        task-neutral architecture guidance. Implement the requirement and use the leaf test
+        After those checks, read README.md, ARCHITECTURE.md, and AGENTS.md if present in the
+        application workspace for task-neutral architecture guidance. An already implemented
+        platform may not contain the bundled scaffold's guidance files. Implement the requirement
+        and use the leaf test
         command for diagnostics, but do not commit in this turn; the runner owns the
         current/local/global gates. Direct Playwright runs do not inject declared JSON seed
         files, so a failure caused only by missing fixture setup is not authoritative. Rely on

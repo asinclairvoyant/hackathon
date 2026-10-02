@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import json
+import hashlib
 import io
+import json
 import os
 import shlex
 import subprocess
@@ -43,7 +44,7 @@ def write_seeded_test(path: Path, source: str, name: str = "empty-state.json",
 
 
 class TemplateCopyTests(unittest.TestCase):
-    def test_bundled_template_overlays_existing_application(self):
+    def test_bundled_template_copies_when_application_source_is_missing(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             template = root / 'template'
@@ -61,14 +62,140 @@ class TemplateCopyTests(unittest.TestCase):
             (output / 'deploy.sh').write_text('platform deploy')
             (output / 'backend/keep.js').write_text('keep')
 
-            main.copy_template_contents(template, output)
+            with patch('sys.stdout', new_callable=io.StringIO) as log:
+                state = main.copy_template_contents(template, output)
 
+            self.assertEqual(state, 'missing')
+            self.assertIn('平台 template：原始模板，已覆盖', log.getvalue())
+            self.assertIn('platform_state=missing bundled_copy=applied', log.getvalue())
             self.assertEqual((output / 'frontend/package.json').read_text(), 'bundled frontend')
             self.assertEqual((output / 'backend/package.json').read_text(), 'bundled backend')
             self.assertEqual((output / 'ARCHITECTURE.md').read_text(), 'generic architecture')
             self.assertEqual((output / 'AGENTS.md').read_text(), 'generic agent guidance')
             self.assertEqual((output / 'backend/keep.js').read_text(), 'keep')
             self.assertFalse((output / 'template.yaml').exists())
+
+    def test_untouched_origin_application_receives_bundled_scaffold(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / 'template'
+            output = root / 'output'
+            (template / 'frontend/src').mkdir(parents=True)
+            (output / 'frontend/src').mkdir(parents=True)
+            (template / 'frontend/src/App.tsx').write_text('bundled app')
+            (output / 'frontend/src/App.tsx').write_text('origin app')
+            (output / 'requirements').mkdir()
+            (output / 'requirements/requirements.yaml').write_text('task requirements')
+            fingerprint = hashlib.sha256(b'origin app').hexdigest()
+
+            with patch.object(main, 'PLATFORM_ORIGIN_SOURCE_SHA256', {'frontend/src/App.tsx': fingerprint}):
+                state = main.copy_template_contents(template, output)
+
+            self.assertEqual(state, 'origin')
+            self.assertEqual((output / 'frontend/src/App.tsx').read_text(), 'bundled app')
+            self.assertEqual((output / 'requirements/requirements.yaml').read_text(), 'task requirements')
+
+    def test_implemented_platform_is_not_overlaid(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / 'template'
+            output = root / 'output'
+            (template / 'frontend/src').mkdir(parents=True)
+            (output / 'frontend/src/pages').mkdir(parents=True)
+            (template / 'frontend/src/App.tsx').write_text('bundled app')
+            (output / 'frontend/src/App.tsx').write_text('origin app')
+            (output / 'frontend/src/pages/Feature.tsx').write_text('implemented REQ-1/2')
+            fingerprint = hashlib.sha256(b'origin app').hexdigest()
+
+            with patch.object(main, 'PLATFORM_ORIGIN_SOURCE_SHA256', {'frontend/src/App.tsx': fingerprint}):
+                with patch('sys.stdout', new_callable=io.StringIO) as log:
+                    state = main.copy_template_contents(template, output)
+
+            self.assertEqual(state, 'existing')
+            self.assertIn('平台 template：已有内容，未覆盖', log.getvalue())
+            self.assertIn('platform_state=existing bundled_copy=skipped', log.getvalue())
+            self.assertEqual((output / 'frontend/src/App.tsx').read_text(), 'origin app')
+            self.assertEqual((output / 'frontend/src/pages/Feature.tsx').read_text(), 'implemented REQ-1/2')
+            self.assertFalse((output / 'ARCHITECTURE.md').exists())
+
+    def test_modified_origin_source_is_existing_platform_even_without_new_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / 'template'
+            output = root / 'output'
+            (template / 'backend/src').mkdir(parents=True)
+            (output / 'backend/src').mkdir(parents=True)
+            (template / 'backend/src/app.js').write_text('bundled app')
+            (output / 'backend/src/app.js').write_text('implemented REQ-3/4')
+            fingerprint = hashlib.sha256(b'origin app').hexdigest()
+
+            with patch.object(main, 'PLATFORM_ORIGIN_SOURCE_SHA256', {'backend/src/app.js': fingerprint}):
+                state = main.copy_template_contents(template, output)
+
+            self.assertEqual(state, 'existing')
+            self.assertEqual((output / 'backend/src/app.js').read_text(), 'implemented REQ-3/4')
+
+    def test_small_unimplemented_origin_variant_receives_bundled_scaffold(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / 'template'
+            output = root / 'output'
+            for base in (template, output):
+                (base / 'backend/src').mkdir(parents=True)
+                (base / 'frontend/src/pages').mkdir(parents=True)
+            (template / 'backend/src/app.js').write_text('bundled backend' * 100)
+            (template / 'frontend/src/App.tsx').write_text('bundled frontend' * 100)
+            (output / 'backend/src/app.js').write_text("app.get('/api/health', healthHandler);\n")
+            (output / 'frontend/src/App.tsx').write_text(
+                '<Routes><Route path="/" element={<HomePage />} /></Routes>\n'
+            )
+            (output / 'frontend/src/pages/HomePage.tsx').write_text(
+                'function HomePage() { return <main><div /></main>; }\n'
+            )
+            origin_fingerprints = {
+                path.relative_to(output).as_posix(): hashlib.sha256(b'other origin revision').hexdigest()
+                for path in (output / 'backend/src').rglob('*') if path.is_file()
+            }
+            origin_fingerprints.update({
+                path.relative_to(output).as_posix(): hashlib.sha256(b'other origin revision').hexdigest()
+                for path in (output / 'frontend/src').rglob('*') if path.is_file()
+            })
+
+            with patch.object(main, 'PLATFORM_ORIGIN_SOURCE_SHA256', origin_fingerprints):
+                state = main.copy_template_contents(template, output)
+
+            self.assertEqual(state, 'origin-variant')
+            self.assertEqual((output / 'frontend/src/App.tsx').read_text(), 'bundled frontend' * 100)
+
+    def test_small_implemented_platform_is_preserved_despite_origin_layout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / 'template'
+            output = root / 'output'
+            for base in (template, output):
+                (base / 'backend/src').mkdir(parents=True)
+                (base / 'frontend/src/pages').mkdir(parents=True)
+            (template / 'backend/src/app.js').write_text('bundled backend' * 100)
+            (template / 'frontend/src/App.tsx').write_text('bundled frontend' * 100)
+            (output / 'backend/src/app.js').write_text("app.get('/api/health', healthHandler);\n")
+            (output / 'frontend/src/App.tsx').write_text(
+                '<Routes><Route path="/" element={<HomePage />} /></Routes>\n'
+            )
+            (output / 'frontend/src/pages/HomePage.tsx').write_text(
+                'function HomePage() { return <main><button>Save</button></main>; }\n'
+            )
+            origin_fingerprints = {
+                path.relative_to(output).as_posix(): hashlib.sha256(b'other origin revision').hexdigest()
+                for source_root in ('backend/src', 'frontend/src')
+                for path in (output / source_root).rglob('*') if path.is_file()
+            }
+
+            with patch.object(main, 'PLATFORM_ORIGIN_SOURCE_SHA256', origin_fingerprints):
+                state = main.copy_template_contents(template, output)
+
+            self.assertEqual(state, 'existing')
+            self.assertIn('<button>Save</button>', (output / 'frontend/src/pages/HomePage.tsx').read_text())
+            self.assertEqual((output / 'frontend/src/App.tsx').read_text(), '<Routes><Route path="/" element={<HomePage />} /></Routes>\n')
 
 
 class DesignPhaseTests(unittest.TestCase):
