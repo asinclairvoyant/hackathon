@@ -459,6 +459,45 @@ class DesignPhaseTests(unittest.TestCase):
 
 
 class FinalReviewTests(unittest.TestCase):
+    def test_no_issues_ends_without_repair_tests_or_commit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            requirements = root / "requirements"
+            output = root / "output"
+            workspace = root / "workspace"
+            requirements.mkdir()
+            output.mkdir()
+            workspace.mkdir()
+            (requirements / "requirements.yaml").write_text("id: ROOT\n")
+            turns = []
+
+            class NoIssuesAgent:
+                def __init__(self, *args, **kwargs):
+                    self.baseline = {}
+                    self.pending_snapshot = None
+
+                def run(self, prompt, *, sync=True):
+                    turns.append(prompt)
+                    self.pending_snapshot = self.baseline
+                    return SimpleNamespace(
+                        error=None,
+                        final_response="No gaps found.\nFINAL_REVIEW_AUDIT: NO_ISSUES",
+                    )
+
+                def close(self):
+                    pass
+
+            with patch.object(main, "prepare_agent_workspace", return_value=workspace), \
+                 patch.object(main, "IsolatedAgent", NoIssuesAgent), \
+                 patch.object(main, "_run_scenario_tests") as tests, \
+                 patch.object(main, "_run_checkpoint") as checkpoint, \
+                 patch("sys.stdout", new_callable=io.StringIO) as log:
+                main._run_final_review_phase(requirements, output, [leaf("REQ-1")], root, None)
+            self.assertEqual(len(turns), 1)
+            tests.assert_not_called()
+            checkpoint.assert_not_called()
+            self.assertIn("SKIPPED repair, tests, and commit", log.getvalue())
+
     def test_final_review_includes_existing_prior_stage_tests(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

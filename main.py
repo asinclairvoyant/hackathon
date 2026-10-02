@@ -171,6 +171,11 @@ def parse_args() -> argparse.Namespace:
         help="Resume an existing output after COUNT completed leaves; reuse tests already present for the next leaf.",
     )
     parser.add_argument(
+        "--final-review-only", action="store_true",
+        default=os.environ.get("ARCBENCH_FINAL_REVIEW_ONLY") == "1",
+        help="Review an already implemented stage without rerunning design or leaf agents.",
+    )
+    parser.add_argument(
         "--type",
         dest="task_type",
         default=os.environ.get("ARCBENCH_TASK_TYPE", "web"),
@@ -2793,8 +2798,11 @@ def _final_review_instructions(skills_dir: Path) -> str:
         Audit every current-stage requirement and scenario against observable implementation.
 
         Your first turn is strictly read-only. Report concrete gaps with node/scenario IDs,
-        or say explicitly that you found none. The runner logs that report before allowing
-        any change. In later turns, you may repair implementation and ADD acceptance test
+        or say explicitly that you found none. End the audit response with exactly one verdict
+        line: FINAL_REVIEW_AUDIT: NO_ISSUES or FINAL_REVIEW_AUDIT: ISSUES_FOUND.
+        If you found no issues, the runner ends final review immediately: no repair turn,
+        test run, or commit. Otherwise it logs your report before allowing any change.
+        In later turns, you may repair implementation and ADD acceptance test
         cases inside the existing one-file-per-scenario .spec.js files. Avoid changing any
         existing test except when it is truly necessary to correct a concrete conflict with
         the original YAML; adding new test lines does not count as changing an old test.
@@ -2905,8 +2913,9 @@ def _run_final_review_phase(
             "Read-only audit now. Compare this stage's original requirements.yaml, including "
             "each scenario, with the current code and tests. Do not edit any file and do not "
             "commit. Return a concise list of concrete gaps with node and scenario IDs, or "
-            "state explicitly that no gaps were found. Your response will be logged before "
-            "the repair turn begins.",
+            "state explicitly that no gaps were found. End with exactly one verdict line: "
+            "FINAL_REVIEW_AUDIT: NO_ISSUES or FINAL_REVIEW_AUDIT: ISSUES_FOUND. "
+            "The NO_ISSUES verdict ends final review without testing or committing.",
             sync=False,
         )
         if getattr(audit, "error", None) is not None:
@@ -2918,6 +2927,10 @@ def _run_final_review_phase(
         issues = str(getattr(audit, "final_response", "") or "").strip()
         if not issues:
             raise RuntimeError("Final-review audit did not report findings or an explicit no-gap verdict")
+        if issues.splitlines()[-1].strip() == "FINAL_REVIEW_AUDIT: NO_ISSUES":
+            print(f"[codex][final-review][no-issues] audit={issues}\n"
+                  "[codex][final-review] SKIPPED repair, tests, and commit", flush=True)
+            return
         print(f"[codex][final-review][issues-before-fix]\n{issues}", flush=True)
         reviewer.retry_unpromoted_final_review_turn()
 
@@ -3679,6 +3692,22 @@ def main() -> int:
         _set_failure_context(stage="requirements_directory_validation")
         if not requirements_dir.is_dir():
             raise FileNotFoundError(f"Requirement directory not found: {requirements_dir}")
+
+        if args.final_review_only:
+            _set_failure_context(stage="final_review_only_setup", phase="final-review")
+            if not output_dir.is_dir():
+                raise FileNotFoundError(f"Final-review output directory not found: {output_dir}")
+            skills_dir = copy_skills_to_output(log_skills_dir, output_dir)
+            log_skills_dir = skills_dir
+            modules = load_root_modules(requirements_dir)
+            _prepare_checkpoint_repo(output_dir, skills_dir)
+            changed_locks = _ensure_dependencies(output_dir)
+            _checkpoint_dependency_repairs(output_dir, changed_locks)
+            _ensure_playwright_browser(output_dir)
+            _set_failure_context(stage="final_review", phase="final-review")
+            _run_final_review_phase(requirements_dir, output_dir, modules, skills_dir,
+                                    os.environ.get("MODEL", "").strip() or None)
+            return 0
 
         _set_failure_context(stage="template_copy")
         copy_template_contents(agent_root / "template", output_dir)
