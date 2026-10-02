@@ -29,7 +29,7 @@ PROTECTED_TEST_INFRASTRUCTURE_FILES = (
     "backend/src/database/prepare_e2e.js",
     "backend/src/database/test_harness.js",
 )
-DESIGN_DOCUMENT_MAX_CHARS = 15_000
+DESIGN_DOCUMENT_MAX_CHARS = 7_000
 SEED_DIRECTORY = "backend/test-e2e/seeds"
 SEED_DECLARATION = re.compile(r"(?m)^[ \t]*//[ \t]*ARC_BENCH_SEED:[ \t]*(\S+)[ \t]*$")
 SEED_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.json\Z")
@@ -74,7 +74,8 @@ def _implementation_test_policy() -> str:
         "Protected test infrastructure: NEVER edit, delete, rename, bypass or replace these files:\n"
         f"{paths}\n- ALL scenario files under backend/test-e2e/**/*.spec.js and "
         f"ALL JSON fixtures under {SEED_DIRECTORY}/ (including earlier leaves).\n"
-        f"The shared design document {DESIGN_DOCUMENT} is also read-only.\n"
+        f"The shared design document {DESIGN_DOCUMENT} and all docs/architecture-*.md "
+        "stage designs are also read-only.\n"
         "Use backend/playwright.config.js's baseURL and server settings as the runtime contract. "
         "Do not change test configuration or application ports just to accommodate a test's "
         "invented absolute URL. Fix product behavior, or request review of a concrete test defect.\n"
@@ -251,6 +252,33 @@ def platform_template_state(output_dir: Path, *, bundled_template_dir: Path | No
     return "existing"
 
 
+def _require_existing_platform_git_history(output_dir: Path) -> str:
+    metadata = output_dir / ".git"
+    if metadata.is_symlink() or not (metadata.is_dir() or metadata.is_file()):
+        raise RuntimeError(
+            "Existing platform template has no .git metadata; refusing to continue without Git history"
+        )
+    toplevel = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"], cwd=output_dir,
+        capture_output=True, text=True,
+    )
+    if toplevel.returncode != 0 or Path(toplevel.stdout.strip()).resolve() != output_dir.resolve():
+        raise RuntimeError(
+            "Existing platform template is not the root of a readable Git repository; "
+            "refusing to continue without its own Git history"
+        )
+    head = subprocess.run(
+        ["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=output_dir,
+        capture_output=True, text=True,
+    )
+    if head.returncode != 0 or not re.fullmatch(r"[0-9a-fA-F]{40,64}", head.stdout.strip()):
+        raise RuntimeError(
+            "Existing platform template has no readable Git commit; "
+            "refusing to continue without Git history"
+        )
+    return head.stdout.strip()
+
+
 def copy_template_contents(template_dir: Path, output_dir: Path) -> str:
     """Copy the bundled scaffold only when no implemented platform is present."""
     if not template_dir.is_dir():
@@ -263,6 +291,8 @@ def copy_template_contents(template_dir: Path, output_dir: Path) -> str:
             "platform_state=existing bundled_copy=skipped",
             flush=True,
         )
+        head = _require_existing_platform_git_history(output_dir)
+        print(f"[codex][TEMPLATE-STATUS] existing_git_history=verified head={head[:12]}", flush=True)
         return state
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -356,7 +386,10 @@ def load_root_modules(requirements_dir: Path) -> list[RequirementModule]:
 
     def dependency_leaves(node_id: str) -> set[str]:
         if node_id not in nodes_by_id:
-            raise ValueError(f"Unknown requirement dependency: {node_id}")
+            # Stage-split YAML may refer to requirements completed in an earlier
+            # run. Their source nodes are unavailable here, so omit their YAML
+            # context and keep only dependencies present in this stage.
+            return set()
         node = nodes_by_id[node_id]
         node_children = [item for item in node.get("children", []) if isinstance(item, dict)]
         if not node_children:
@@ -414,7 +447,7 @@ def load_root_modules(requirements_dir: Path) -> list[RequirementModule]:
             if dependency_id in seen:
                 return
             if dependency_id not in nodes_by_id:
-                raise ValueError(f"Unknown dependency {dependency_id}")
+                return
             seen.add(dependency_id)
             dependency = nodes_by_id[dependency_id]
             visit(dependency)
@@ -444,6 +477,21 @@ def load_root_modules(requirements_dir: Path) -> list[RequirementModule]:
         )
         for index, (leaf, ancestors) in enumerate(ordered_leaves, start=1)
     ]
+
+
+def _stage_design_document(modules: list[RequirementModule]) -> str:
+    """Name a stage design after its visible top-level REQ numbers."""
+    numbers: set[int] = set()
+    for module in modules:
+        top_level = module.ancestor_path[1] if len(module.ancestor_path) > 1 else module.subtree
+        identifier = str(top_level.get("id") or top_level.get("req_id") or "")
+        match = re.match(r"(?i)^REQ[-_]?(\d+)(?:[-_].*)?$", identifier)
+        if match is None:
+            continue
+        numbers.add(int(match.group(1)))
+    if not numbers:
+        return DESIGN_DOCUMENT
+    return f"docs/architecture-{'-'.join(str(number) for number in sorted(numbers))}.md"
 
 
 def _codex_config(CodexConfig: Any) -> Any:
@@ -486,7 +534,8 @@ def _shared_developer_instructions(skills_dir: Path) -> str:
         the prompt. Original requirement files are inaccessible at the OS level. Use only the
         supplied requirement context and the shared design document at {DESIGN_DOCUMENT}.
         Read that document before working, but the supplied requirement YAML is authoritative
-        whenever it conflicts with the design. Never modify or delete the design document.
+        whenever it conflicts with the design. Never modify or delete that document or any
+        earlier-stage design under docs/architecture-*.md.
         Inspect `git status --short` and `git log -5 --oneline` before editing.
         The workspace has a sanitized Git history with preserved commit messages;
         original object hashes appear in the runner handoff.
@@ -501,7 +550,7 @@ def _shared_developer_instructions(skills_dir: Path) -> str:
     ).strip()
 
 
-def _design_developer_instructions() -> str:
+def _design_developer_instructions(document_path: str = DESIGN_DOCUMENT) -> str:
     return textwrap.dedent(
         f"""
         You are the architecture design agent for this ARC-Bench run. Before any remaining leaf
@@ -515,11 +564,14 @@ def _design_developer_instructions() -> str:
         with a YAML parser, but print only bounded, task-relevant fields from each query. Avoid
         repeating large outputs; keep each requirement-inspection result under about 8,000 characters.
 
-        Your only persistent change is {DESIGN_DOCUMENT}. Do not change application source,
+        Before drafting, check whether earlier-stage design files exist under docs/ and read
+        any you find. They are context for the already built platform, not a substitute for
+        this stage's requirements.yaml. Do not edit the earlier designs.
+
+        Your only persistent change is {document_path}. Do not change application source,
         configuration, dependencies, tests, fixtures, or any other file. Do not create a commit;
-        the runner validates and commits the document. Aim for 10,000-12,000 characters when the
-        requirements warrant it; 15,000 characters is a hard maximum. Do not pad a simpler design
-        to meet the target. Keep it concise and actionable. Cover the selected technical route,
+        the runner validates and commits the document. Keep the document at or below 5,000
+        characters. Do not pad a simpler design to meet the limit. Cover the selected technical route,
         module ownership, data and mutation boundaries, cross-feature
         invariants, and important risks or fallback decisions. Reuse the starter's general-purpose
         capabilities where suitable; do not duplicate or contradict its existing guidance without
@@ -533,15 +585,15 @@ def _design_developer_instructions() -> str:
     ).strip()
 
 
-def _design_prompt() -> str:
+def _design_prompt(document_path: str = DESIGN_DOCUMENT) -> str:
     return textwrap.dedent(
         f"""
         Inspect ./requirements.yaml and the existing application. Read README.md and
         ARCHITECTURE.md when present; an already implemented platform need not contain
-        the bundled scaffold's guidance files. Then write a global design document at
-        {DESIGN_DOCUMENT}.
-        Recommended length: 10,000-12,000 characters when the task's complexity justifies it;
-        hard limit: 15,000 characters. A shorter complete design is better than filler. Include a
+        the bundled scaffold's guidance files. Check docs/ for design documents from earlier
+        stages and read them if present. Do not change them. Then write this stage's design at
+        {document_path}. Limit it to 5,000 characters. A shorter complete design is better than
+        filler. Include a
         concrete technical route, module/interface boundaries, state ownership and persistence
         rules, cross-feature contracts and their requirement IDs, exceptions or negative
         constraints, and the top risks or fallback decisions. Do not copy scenarios into the design.
@@ -565,11 +617,11 @@ def _design_prompt() -> str:
     ).strip()
 
 
-def _validate_design_document(workspace: Path) -> str:
-    document_path = workspace / DESIGN_DOCUMENT
-    if document_path.is_symlink() or not document_path.is_file():
-        raise RuntimeError(f"Design agent did not create a regular {DESIGN_DOCUMENT}")
-    content = document_path.read_text(encoding="utf-8").strip()
+def _validate_design_document(workspace: Path, document_path: str = DESIGN_DOCUMENT) -> str:
+    target = workspace / document_path
+    if target.is_symlink() or not target.is_file():
+        raise RuntimeError(f"Design agent did not create a regular {document_path}")
+    content = target.read_text(encoding="utf-8").strip()
     if not 100 <= len(content) <= DESIGN_DOCUMENT_MAX_CHARS:
         raise RuntimeError(
             f"Design document must contain 100-{DESIGN_DOCUMENT_MAX_CHARS} characters, got {len(content)}"
@@ -577,11 +629,11 @@ def _validate_design_document(workspace: Path) -> str:
     return content
 
 
-def _design_review_developer_instructions() -> str:
+def _design_review_developer_instructions(document_path: str = DESIGN_DOCUMENT) -> str:
     return textwrap.dedent(
         f"""
         You are an independent design-review agent. The design agent has drafted
-        {DESIGN_DOCUMENT}; do not assume it is correct. A byte-for-byte copy of the complete
+        {document_path}; do not assume it is correct. A byte-for-byte copy of the complete
         original requirements.yaml is at ./requirements.yaml in this private workspace.
         Read it with your file tools, not from an initial prompt dump. Compare the design's
         concrete technical claims and cross-feature invariants against the relevant requirement
@@ -593,9 +645,9 @@ def _design_review_developer_instructions() -> str:
         the design. Internal implementation choices are allowed when they do not impose new
         user-facing behavior. If a claim contradicts requirements, invents a required behavior,
         or omits a critical cross-feature constraint, correct the document yourself. Preserve useful
-        detail, aim for 10,000-12,000 characters when warranted, and never exceed 15,000 characters.
+        detail, and keep the document at or below 5,000 characters.
         Do not pad it merely to meet the target. The YAML is authoritative. Your only permitted
-        file change is {DESIGN_DOCUMENT}; do not change the YAML, application code, tests, template guidance,
+        file change is {document_path}; do not change the YAML, application code, tests, template guidance,
         configuration, or dependencies. Do not create a commit; the runner validates and commits
         the reviewed document. If the design is sound, leave it unchanged.
 
@@ -607,14 +659,14 @@ def _design_review_developer_instructions() -> str:
     ).strip()
 
 
-def _design_review_prompt() -> str:
+def _design_review_prompt(document_path: str = DESIGN_DOCUMENT) -> str:
     return textwrap.dedent(
         f"""
-        Independently audit {DESIGN_DOCUMENT} against ./requirements.yaml and the existing
+        Independently audit {document_path} against ./requirements.yaml and the existing
         application's README.md, ARCHITECTURE.md, and AGENTS.md when present. Read the available
         files with your own tools. Check
         every concrete assertion in the design, focusing on whether its generalizations have
-        requirement exceptions. Correct any contradiction in {DESIGN_DOCUMENT} before reporting
+        requirement exceptions. Correct any contradiction in {document_path} before reporting
         DESIGN_REVIEW: REVISED; otherwise report DESIGN_REVIEW: PASS. No other files may change.
         """
     ).strip()
@@ -1429,25 +1481,28 @@ def _head(output_dir: Path, skills_dir: Path) -> str | None:
     return str(value).strip() if value else None
 
 
-def _run_design_review_phase(requirements_dir: Path, output_dir: Path, model: str | None) -> str:
+def _run_design_review_phase(
+    requirements_dir: Path, output_dir: Path, model: str | None,
+    document_path: str = DESIGN_DOCUMENT,
+) -> str:
     _set_failure_context(stage="design_review_workspace", phase="design-review")
     workspace = prepare_agent_workspace(
-        output_dir, requirements_dir, "design-review", {DESIGN_DOCUMENT},
+        output_dir, requirements_dir, "design-review", {document_path},
     )
     source_yaml = requirements_dir / "requirements.yaml"
     if not source_yaml.is_file():
         raise FileNotFoundError(f"requirements.yaml not found: {source_yaml}")
     shutil.copy2(source_yaml, workspace / "requirements.yaml")
-    _validate_design_document(workspace)
-    initial_document = (workspace / DESIGN_DOCUMENT).read_bytes()
+    _validate_design_document(workspace, document_path)
+    initial_document = (workspace / document_path).read_bytes()
     reviewer = None
     try:
         _set_failure_context(stage="design_review_session_start", phase="design-review")
         reviewer = IsolatedAgent(
-            workspace, output_dir, requirements_dir, "design-review", {DESIGN_DOCUMENT},
-            model, _design_review_developer_instructions(),
+            workspace, output_dir, requirements_dir, "design-review", {document_path},
+            model, _design_review_developer_instructions(document_path),
         )
-        prompt = _design_review_prompt()
+        prompt = _design_review_prompt(document_path)
         for turn in (1, 2):
             _set_failure_context(stage="design_review_run", phase="design-review")
             try:
@@ -1455,10 +1510,10 @@ def _run_design_review_phase(requirements_dir: Path, output_dir: Path, model: st
                 if getattr(result, "error", None) is not None:
                     raise RuntimeError(f"Design reviewer failed: {result.error}")
                 _set_failure_context(stage="design_review_validation", phase="design-review")
-                content = _validate_design_document(workspace)
+                content = _validate_design_document(workspace, document_path)
                 verdict = _validate_design_review_response(
                     getattr(result, "final_response", None),
-                    changed=(workspace / DESIGN_DOCUMENT).read_bytes() != initial_document,
+                    changed=(workspace / document_path).read_bytes() != initial_document,
                 )
                 reviewer.sync_changes()
                 print(
@@ -1476,7 +1531,7 @@ def _run_design_review_phase(requirements_dir: Path, output_dir: Path, model: st
                 reviewer.retry_unpromoted_design_turn()
                 prompt = (
                     f"Correct your design review output. The previous turn failed validation: "
-                    f"{type(error).__name__}: {error}. Recheck {DESIGN_DOCUMENT} against "
+                    f"{type(error).__name__}: {error}. Recheck {document_path} against "
                     "./requirements.yaml, leave only the design document changed if correction "
                     "is needed, and end with the required DESIGN_REVIEW verdict line."
                 )
@@ -1486,10 +1541,13 @@ def _run_design_review_phase(requirements_dir: Path, output_dir: Path, model: st
             reviewer.close()
 
 
-def _run_design_phase(requirements_dir: Path, output_dir: Path, model: str | None) -> None:
+def _run_design_phase(
+    requirements_dir: Path, output_dir: Path, model: str | None,
+    document_path: str = DESIGN_DOCUMENT,
+) -> None:
     _set_failure_context(stage="design_workspace", phase="design")
     workspace = prepare_agent_workspace(
-        output_dir, requirements_dir, "design", {DESIGN_DOCUMENT},
+        output_dir, requirements_dir, "design", {document_path},
     )
     source_yaml = requirements_dir / "requirements.yaml"
     if not source_yaml.is_file():
@@ -1499,10 +1557,10 @@ def _run_design_phase(requirements_dir: Path, output_dir: Path, model: str | Non
     try:
         _set_failure_context(stage="design_agent_session_start", phase="design")
         agent = IsolatedAgent(
-            workspace, output_dir, requirements_dir, "design", {DESIGN_DOCUMENT},
-            model, _design_developer_instructions(),
+            workspace, output_dir, requirements_dir, "design", {document_path},
+            model, _design_developer_instructions(document_path),
         )
-        prompt = _design_prompt()
+        prompt = _design_prompt(document_path)
         for turn in (1, 2):
             _set_failure_context(stage="design_agent_run", phase="design")
             try:
@@ -1510,7 +1568,7 @@ def _run_design_phase(requirements_dir: Path, output_dir: Path, model: str | Non
                 if getattr(result, "error", None) is not None:
                     raise RuntimeError(f"Design agent failed: {result.error}")
                 _set_failure_context(stage="design_document_validation", phase="design")
-                content = _validate_design_document(workspace)
+                content = _validate_design_document(workspace, document_path)
                 agent.sync_changes()
                 break
             except Exception as error:
@@ -1523,26 +1581,30 @@ def _run_design_phase(requirements_dir: Path, output_dir: Path, model: str | Non
                 agent.retry_unpromoted_design_turn()
                 prompt = (
                     f"Correct your design-only output. The previous turn failed validation: "
-                    f"{type(error).__name__}: {error}. Leave only {DESIGN_DOCUMENT} changed; "
+                    f"{type(error).__name__}: {error}. Leave only {document_path} changed; "
                     "keep it concise, avoid scenario/test expectations, and do not commit."
                 )
-        content = _run_design_review_phase(requirements_dir, output_dir, model)
+        content = _run_design_review_phase(requirements_dir, output_dir, model, document_path)
         _set_failure_context(stage="design_checkpoint", phase="design")
+        checkpoint_paths = [document_path]
+        if document_path != DESIGN_DOCUMENT:
+            shutil.copy2(output_dir / document_path, output_dir / DESIGN_DOCUMENT)
+            checkpoint_paths.append(DESIGN_DOCUMENT)
         staged = subprocess.run(
-            ["git", "add", "--", DESIGN_DOCUMENT],
+            ["git", "add", "--", *checkpoint_paths],
             cwd=output_dir, capture_output=True, text=True,
         )
         if staged.returncode != 0:
             raise RuntimeError(f"Design checkpoint failed: {staged.stderr.strip() or staged.stdout.strip()}")
         changed = subprocess.run(
-            ["git", "diff", "--cached", "--quiet", "HEAD", "--", DESIGN_DOCUMENT],
+            ["git", "diff", "--cached", "--quiet", "HEAD", "--", *checkpoint_paths],
             cwd=output_dir, capture_output=True, text=True,
         )
         if changed.returncode not in (0, 1):
             raise RuntimeError(f"Design checkpoint diff failed: {changed.stderr.strip()}")
         if changed.returncode == 1:
             committed = subprocess.run(
-                ["git", "commit", "--only", "-m", "design: establish reviewed global architecture", "--", DESIGN_DOCUMENT],
+                ["git", "commit", "--only", "-m", "design: establish reviewed global architecture", "--", *checkpoint_paths],
                 cwd=output_dir, capture_output=True, text=True,
             )
             if committed.returncode != 0:
@@ -1550,7 +1612,7 @@ def _run_design_phase(requirements_dir: Path, output_dir: Path, model: str | Non
                     f"Design checkpoint failed: {committed.stderr.strip() or committed.stdout.strip()}"
                 )
         print(
-            f"[codex][design] Ready {DESIGN_DOCUMENT} ({len(content)} characters, "
+            f"[codex][design] Ready {document_path} ({len(content)} characters, "
             f"checkpoint={'created' if changed.returncode == 1 else 'unchanged'}) "
             f"before leaf agents start", flush=True,
         )
@@ -1706,6 +1768,11 @@ def _hash_paths(output_dir: Path, relative_paths: set[str]) -> dict[str, str]:
 
 def _protected_test_infrastructure_paths(output_dir: Path) -> set[str]:
     paths = {*PROTECTED_TEST_INFRASTRUCTURE_FILES, DESIGN_DOCUMENT}
+    paths.update(
+        path.relative_to(output_dir).as_posix()
+        for path in (output_dir / "docs").glob("architecture-*.md")
+        if path.is_file()
+    )
     test_root = output_dir / "backend" / "test-e2e"
     if test_root.is_dir():
         paths.update(
@@ -2972,8 +3039,17 @@ def implement_modules(
     _set_failure_context(stage="checkpoint_repository_setup")
     _prepare_checkpoint_repo(output_dir, skills_dir)
 
-    if resume_completed < len(modules) and (resume_completed == 0 or not (output_dir / DESIGN_DOCUMENT).is_file()):
-        _run_design_phase(requirements_dir, output_dir, model)
+    stage_document = _stage_design_document(modules)
+    staged_design = output_dir / stage_document
+    current_design = output_dir / DESIGN_DOCUMENT
+    design_ready = staged_design.is_file() and current_design.is_file()
+    if design_ready and stage_document != DESIGN_DOCUMENT:
+        design_ready = staged_design.read_bytes() == current_design.read_bytes()
+    if resume_completed < len(modules) and (resume_completed == 0 or not design_ready):
+        if stage_document == DESIGN_DOCUMENT:
+            _run_design_phase(requirements_dir, output_dir, model)
+        else:
+            _run_design_phase(requirements_dir, output_dir, model, stage_document)
     _set_failure_context(stage="runner_dependency_setup")
     changed_locks = _ensure_dependencies(output_dir)
     _set_failure_context(stage="runner_dependency_checkpoint")

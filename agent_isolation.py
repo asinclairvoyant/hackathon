@@ -475,8 +475,13 @@ class IsolatedAgent:
                                   and path in self.baseline)
             if unexpected:
                 raise RuntimeError(f"{self.role} agent modified files outside its leaf scope: {sorted(unexpected)}")
-        elif self.role == "implement" and DESIGN_DOCUMENT in changed:
-            raise RuntimeError(f"Implementation agent modified read-only {DESIGN_DOCUMENT}")
+        elif self.role == "implement":
+            changed_designs = sorted(
+                path for path in changed
+                if path == DESIGN_DOCUMENT or (path.startswith("docs/architecture-") and path.endswith(".md"))
+            )
+            if changed_designs:
+                raise RuntimeError(f"Implementation agent modified read-only design document: {changed_designs}")
         return changed
 
     def retry_unpromoted_design_turn(self) -> None:

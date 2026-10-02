@@ -44,6 +44,17 @@ def write_seeded_test(path: Path, source: str, name: str = "empty-state.json",
 
 
 class TemplateCopyTests(unittest.TestCase):
+    @staticmethod
+    def commit_platform_baseline(output: Path) -> None:
+        for command in (
+            ["git", "init", "-q"],
+            ["git", "config", "user.name", "Test"],
+            ["git", "config", "user.email", "test@localhost"],
+            ["git", "add", "-A"],
+            ["git", "commit", "-qm", "implemented platform baseline"],
+        ):
+            subprocess.run(command, cwd=output, check=True)
+
     def test_bundled_template_copies_when_application_source_is_missing(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -105,6 +116,7 @@ class TemplateCopyTests(unittest.TestCase):
             (template / 'frontend/src/App.tsx').write_text('bundled app')
             (output / 'frontend/src/App.tsx').write_text('origin app')
             (output / 'frontend/src/pages/Feature.tsx').write_text('implemented REQ-1/2')
+            self.commit_platform_baseline(output)
             fingerprint = hashlib.sha256(b'origin app').hexdigest()
 
             with patch.object(main, 'PLATFORM_ORIGIN_SOURCE_SHA256', {'frontend/src/App.tsx': fingerprint}):
@@ -114,6 +126,7 @@ class TemplateCopyTests(unittest.TestCase):
             self.assertEqual(state, 'existing')
             self.assertIn('平台 template：已有内容，未覆盖', log.getvalue())
             self.assertIn('platform_state=existing bundled_copy=skipped', log.getvalue())
+            self.assertIn('existing_git_history=verified', log.getvalue())
             self.assertEqual((output / 'frontend/src/App.tsx').read_text(), 'origin app')
             self.assertEqual((output / 'frontend/src/pages/Feature.tsx').read_text(), 'implemented REQ-1/2')
             self.assertFalse((output / 'ARCHITECTURE.md').exists())
@@ -127,6 +140,7 @@ class TemplateCopyTests(unittest.TestCase):
             (output / 'backend/src').mkdir(parents=True)
             (template / 'backend/src/app.js').write_text('bundled app')
             (output / 'backend/src/app.js').write_text('implemented REQ-3/4')
+            self.commit_platform_baseline(output)
             fingerprint = hashlib.sha256(b'origin app').hexdigest()
 
             with patch.object(main, 'PLATFORM_ORIGIN_SOURCE_SHA256', {'backend/src/app.js': fingerprint}):
@@ -184,6 +198,7 @@ class TemplateCopyTests(unittest.TestCase):
             (output / 'frontend/src/pages/HomePage.tsx').write_text(
                 'function HomePage() { return <main><button>Save</button></main>; }\n'
             )
+            self.commit_platform_baseline(output)
             origin_fingerprints = {
                 path.relative_to(output).as_posix(): hashlib.sha256(b'other origin revision').hexdigest()
                 for source_root in ('backend/src', 'frontend/src')
@@ -197,6 +212,35 @@ class TemplateCopyTests(unittest.TestCase):
             self.assertIn('<button>Save</button>', (output / 'frontend/src/pages/HomePage.tsx').read_text())
             self.assertEqual((output / 'frontend/src/App.tsx').read_text(), '<Routes><Route path="/" element={<HomePage />} /></Routes>\n')
 
+    def test_implemented_platform_without_git_history_fails_before_any_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / 'template'
+            output = root / 'output'
+            (template / 'frontend/src').mkdir(parents=True)
+            (output / 'frontend/src').mkdir(parents=True)
+            (template / 'frontend/src/App.tsx').write_text('bundled app')
+            (output / 'frontend/src/App.tsx').write_text('implemented app')
+
+            with self.assertRaisesRegex(RuntimeError, 'no .git metadata'):
+                main.copy_template_contents(template, output)
+
+            self.assertEqual((output / 'frontend/src/App.tsx').read_text(), 'implemented app')
+
+    def test_implemented_platform_with_unborn_git_repo_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / 'template'
+            output = root / 'output'
+            (template / 'frontend/src').mkdir(parents=True)
+            (output / 'frontend/src').mkdir(parents=True)
+            (template / 'frontend/src/App.tsx').write_text('bundled app')
+            (output / 'frontend/src/App.tsx').write_text('implemented app')
+            subprocess.run(["git", "init", "-q"], cwd=output, check=True)
+
+            with self.assertRaisesRegex(RuntimeError, 'no readable Git commit'):
+                main.copy_template_contents(template, output)
+
 
 class DesignPhaseTests(unittest.TestCase):
     def test_design_prompt_requires_bounded_structural_yaml_review(self):
@@ -209,9 +253,10 @@ class DesignPhaseTests(unittest.TestCase):
         self.assertIn("Read leaf descriptions without their", prompt)
         self.assertIn("Read the exact scenario steps only", prompt)
         self.assertIn("Loading the entire YAML internally with PyYAML is fine", prompt)
-        self.assertIn("10,000-12,000 characters", prompt)
-        self.assertIn("15,000 characters", prompt)
-        self.assertIn("15,000 characters", main._design_review_developer_instructions())
+        self.assertIn("5,000 characters", prompt)
+        self.assertRegex(main._design_developer_instructions(), r"5,000\s+characters")
+        self.assertRegex(main._design_review_developer_instructions(), r"5,000\s+characters")
+        self.assertIn("check docs/", prompt.lower())
 
     def test_role_prompts_do_not_require_using_every_template_component(self):
         instructions = (
@@ -227,17 +272,20 @@ class DesignPhaseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             output, requirements = root / "output", root / "requirements"
+            stage_document = "docs/architecture-1-2.md"
             output.mkdir()
             requirements.mkdir()
             (requirements / "requirements.yaml").write_text(
                 "id: ROOT\nchildren:\n- id: REQ-1\n  description: full design input\n"
             )
             (output / "README.md").write_text("starter application")
+            (output / "docs").mkdir()
+            (output / "docs/architecture-0.md").write_text("Earlier-stage design")
             for command in (
                 ["git", "init", "-q"],
                 ["git", "config", "user.name", "Test"],
                 ["git", "config", "user.email", "test@localhost"],
-                ["git", "add", "README.md"],
+                ["git", "add", "README.md", "docs/architecture-0.md"],
                 ["git", "commit", "-qm", "baseline"],
             ):
                 subprocess.run(command, cwd=output, check=True)
@@ -253,8 +301,9 @@ class DesignPhaseTests(unittest.TestCase):
                     self.assertEqual = unittest.TestCase().assertEqual
                     self.assertIn = unittest.TestCase().assertIn
                     self.assertIn(role, {"design", "design-review"})
-                    self.assertEqual(allowed_files, {main.DESIGN_DOCUMENT})
+                    self.assertEqual(allowed_files, {stage_document})
                     self.assertEqual((workspace / "README.md").read_text(), "starter application")
+                    self.assertEqual((workspace / "docs/architecture-0.md").read_text(), "Earlier-stage design")
                     self.assertEqual(
                         (workspace / "requirements.yaml").read_bytes(),
                         (requirements_dir / "requirements.yaml").read_bytes(),
@@ -265,7 +314,7 @@ class DesignPhaseTests(unittest.TestCase):
                     self.assertEqual(sync, False)
                     assert "./requirements.yaml" in prompt
                     assert "full design input" not in prompt
-                    target = self.workspace / main.DESIGN_DOCUMENT
+                    target = self.workspace / stage_document
                     target.parent.mkdir(parents=True, exist_ok=True)
                     if self.role == "design":
                         target.write_text(
@@ -283,24 +332,27 @@ class DesignPhaseTests(unittest.TestCase):
                     ))
 
                 def sync_changes(self):
-                    target = self.output_dir / main.DESIGN_DOCUMENT
+                    target = self.output_dir / stage_document
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes((self.workspace / main.DESIGN_DOCUMENT).read_bytes())
+                    target.write_bytes((self.workspace / stage_document).read_bytes())
 
                 def close(self):
                     pass
 
             with patch.object(main, "IsolatedAgent", DesignAgent):
-                main._run_design_phase(requirements, output, "test-model")
+                main._run_design_phase(requirements, output, "test-model", stage_document)
+            self.assertTrue((output / stage_document).is_file())
             self.assertTrue((output / main.DESIGN_DOCUMENT).is_file())
             committed = subprocess.run(
                 ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
                 cwd=output, check=True, capture_output=True, text=True,
-            ).stdout.strip()
-            self.assertEqual(committed, main.DESIGN_DOCUMENT)
+            ).stdout.splitlines()
+            self.assertEqual(set(committed), {stage_document, main.DESIGN_DOCUMENT})
             self.assertEqual(events, [("start", "design"), ("start", "design-review")])
             self.assertIn("Creating a branch points to an existing commit.",
-                          (output / main.DESIGN_DOCUMENT).read_text())
+                          (output / stage_document).read_text())
+            self.assertEqual((output / main.DESIGN_DOCUMENT).read_text(), (output / stage_document).read_text())
+            self.assertEqual((output / "docs/architecture-0.md").read_text(), "Earlier-stage design")
             self.assertNotIn("Every branch action", (output / main.DESIGN_DOCUMENT).read_text())
             message = subprocess.run(
                 ["git", "log", "-1", "--format=%s"], cwd=output,
@@ -375,10 +427,10 @@ class DesignPhaseTests(unittest.TestCase):
                 main._validate_design_document(root)
             target = root / main.DESIGN_DOCUMENT
             target.parent.mkdir(parents=True)
-            target.write_text("x" * 15_000)
-            self.assertEqual(len(main._validate_design_document(root)), 15_000)
-            target.write_text("x" * 15_001)
-            with self.assertRaisesRegex(RuntimeError, "100-15000"):
+            target.write_text("x" * 7_000)
+            self.assertEqual(len(main._validate_design_document(root)), 7_000)
+            target.write_text("x" * 7_001)
+            with self.assertRaisesRegex(RuntimeError, "100-7000"):
                 main._validate_design_document(root)
 
     def test_design_agent_is_document_only_and_implement_cannot_edit_it(self):
@@ -399,6 +451,8 @@ class DesignPhaseTests(unittest.TestCase):
         agent.role = "implement"
         with self.assertRaisesRegex(RuntimeError, "read-only"):
             agent._changed_files({**agent.baseline, main.DESIGN_DOCUMENT: "revised"})
+        with self.assertRaisesRegex(RuntimeError, "read-only"):
+            agent._changed_files({**agent.baseline, "docs/architecture-1-2.md": "revised"})
         agent.role = "design-review"
         with self.assertRaisesRegex(RuntimeError, "outside its leaf scope"):
             agent._changed_files({**agent.baseline, "README.md": "revised"})
@@ -668,6 +722,28 @@ class RequirementContextTests(unittest.TestCase):
             for node in current.dependency_context:
                 self.assertNotIn("children", node)
                 self.assertNotIn("scenarios", node)
+
+    def test_split_stage_omits_unavailable_prior_requirement_context(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = {"id": "ROOT", "children": [
+                {"id": "REQ-3", "dependencies": ["REQ-1"], "children": [
+                    {"id": "REQ-3-1", "dependencies": ["REQ-2-4"],
+                     "scenarios": [{"name": "current flow"}]},
+                ]},
+                {"id": "REQ-4", "children": [
+                    {"id": "REQ-4-1", "dependencies": ["REQ-3-1"],
+                     "scenarios": [{"name": "later flow"}]},
+                ]},
+            ]}
+            Path(directory, "requirements.yaml").write_text(yaml.safe_dump(root))
+            modules = main.load_root_modules(Path(directory))
+            self.assertEqual([module.node_id for module in modules], ["REQ-3-1", "REQ-4-1"])
+            self.assertEqual(main._stage_design_document(modules), "docs/architecture-3-4.md")
+            self.assertEqual(modules[0].dependency_context, ())
+            self.assertEqual(modules[0].prerequisite_ids, ())
+            self.assertEqual([node["id"] for node in modules[1].dependency_context], ["REQ-3-1"])
+            context, _ = main._requirements_yaml(modules[0], [])
+            self.assertEqual(yaml.safe_load(context)["dependencies"], [])
 
     def test_transitive_dependencies_and_no_unrelated_scenarios(self):
         with tempfile.TemporaryDirectory() as directory:
