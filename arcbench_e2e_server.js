@@ -19,18 +19,15 @@ const testRoot = path.resolve(backendDir, 'test-e2e');
 const seedFixtures = new Map();
 
 for (const [testFile, seedFile] of Object.entries(seedMap)) {
-  if (seedFile === null) {
-    seedFixtures.set(testFile, null);
-    continue;
-  }
   if (typeof seedFile !== 'string') {
     throw new Error(`Invalid seed mapping for ${testFile}`);
   }
   const resolved = path.resolve(backendDir, seedFile);
   const real = fs.realpathSync(resolved);
-  if (!resolved.startsWith(testRoot + path.sep) || !real.startsWith(testRoot + path.sep)
+  if (!resolved.startsWith(path.join(testRoot, 'seeds') + path.sep)
+      || !real.startsWith(path.join(testRoot, 'seeds') + path.sep)
       || !fs.lstatSync(resolved).isFile()) {
-    throw new Error(`Scenario seed must be a regular file under test-e2e: ${seedFile}`);
+    throw new Error(`Scenario seed must be a regular file under test-e2e/seeds: ${seedFile}`);
   }
   seedFixtures.set(testFile, JSON.parse(fs.readFileSync(resolved, 'utf8')));
 }
@@ -47,7 +44,6 @@ async function resetSelection(req) {
     throw new Error('Unknown Playwright test file or title in reset request');
   }
   const seed = seedFixtures.get(request.file);
-  if (seed === null) return null;
   if (!Object.prototype.hasOwnProperty.call(seed, 'cases')) return seed;
   if (Object.prototype.hasOwnProperty.call(seed.cases, request.title)) {
     return seed.cases[request.title];
@@ -64,7 +60,6 @@ function respond(res, status, body) {
 async function main() {
   const harness = createRuntimeDatabaseHarness({ seedDefault: false });
   await harness.setup();
-  await harness.seed((db) => db.seedDefault());
 
   const app = require(path.join(backendDir, 'src/app.js'));
   if (typeof app !== 'function') {
@@ -87,14 +82,10 @@ async function main() {
         resetSelection(req).then(
           (fixture) => {
             resetQueue = resetQueue.catch(() => {}).then(() => harness.reset(async (db) => {
-              if (fixture === null) {
-                await db.seedDefault();
-              } else {
-                if (typeof seedDatabase.seedScenario !== 'function') {
-                  throw new Error('Custom scenario seed requires seedScenario(fixture, db) in backend/src/database/seed_db.js');
-                }
-                await seedDatabase.seedScenario(fixture, db);
+              if (typeof seedDatabase.seedScenario !== 'function') {
+                throw new Error('JSON scenario seed requires seedScenario(fixture, db) in backend/src/database/seed_db.js');
               }
+              await seedDatabase.seedScenario(fixture, db);
             }));
             resetQueue.then(
               () => respond(res, 200, { reset: true }),

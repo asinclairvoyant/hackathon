@@ -30,13 +30,16 @@ PROTECTED_TEST_INFRASTRUCTURE_FILES = (
     "backend/src/database/test_harness.js",
 )
 DESIGN_DOCUMENT_MAX_CHARS = 15_000
+SEED_DIRECTORY = "backend/test-e2e/seeds"
+SEED_DECLARATION = re.compile(r"(?m)^[ \t]*//[ \t]*ARC_BENCH_SEED:[ \t]*(\S+)[ \t]*$")
+SEED_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.json\Z")
 
 
 def _implementation_test_policy() -> str:
     paths = "\n".join(f"- {path}" for path in PROTECTED_TEST_INFRASTRUCTURE_FILES)
     review = (
         "You may call request_test_review(reason, evidence) when concrete evidence shows a test "
-        "or its optional seed contradicts the scenario or the test runtime contract. The tool ends "
+        "or its declared JSON seed contradicts the scenario or the test runtime contract. The tool ends "
         "this turn and asks "
         "the runner for independent review. You may request review on any implementation turn, "
         "including after an earlier review. Each turn otherwise ends with a runner test gate. "
@@ -52,7 +55,7 @@ def _implementation_test_policy() -> str:
     return (
         "Protected test infrastructure: NEVER edit, delete, rename, bypass or replace these files:\n"
         f"{paths}\n- ALL scenario files under backend/test-e2e/**/*.spec.js and "
-        "backend/test-e2e/**/*.seed.json (including earlier leaves).\n"
+        f"ALL JSON fixtures under {SEED_DIRECTORY}/ (including earlier leaves).\n"
         f"The shared design document {DESIGN_DOCUMENT} is also read-only.\n"
         "Use backend/playwright.config.js's baseURL and server settings as the runtime contract. "
         "Do not change test configuration or application ports just to accommodate a test's "
@@ -82,13 +85,29 @@ class ScenarioTestSpec:
     scenario_name: str
     test_file: str
 
-    @property
-    def seed_file(self) -> str:
-        return self.test_file.removesuffix(".spec.js") + ".seed.json"
+def _seed_file_for_spec(output_dir: Path, spec: ScenarioTestSpec) -> str:
+    source = (output_dir / spec.test_file).read_text(encoding="utf-8")
+    declarations = SEED_DECLARATION.findall(source)
+    if not declarations:
+        raise RuntimeError(
+            f"Missing JSON seed declaration in {spec.test_file} (scenario={spec.scenario_id}). "
+            f"Add exactly one '// ARC_BENCH_SEED: <name>.json' line; the file must exist under "
+            f"{SEED_DIRECTORY}/"
+        )
+    if len(declarations) != 1 or not SEED_NAME.fullmatch(declarations[0]) or ".." in declarations[0]:
+        raise RuntimeError(
+            f"Invalid JSON seed declaration in {spec.test_file} (scenario={spec.scenario_id}): "
+            f"expected exactly one '// ARC_BENCH_SEED: <name>.json' line with a safe filename "
+            f"under {SEED_DIRECTORY}/"
+        )
+    return f"{SEED_DIRECTORY}/{declarations[0]}"
 
 
-def _scenario_artifact_paths(test_specs: list[ScenarioTestSpec]) -> set[str]:
-    return {path for spec in test_specs for path in (spec.test_file, spec.seed_file)}
+def _scenario_artifact_paths(test_specs: list[ScenarioTestSpec], output_dir: Path | None = None) -> set[str]:
+    paths = {spec.test_file for spec in test_specs}
+    if output_dir is not None:
+        paths.update(_seed_file_for_spec(output_dir, spec) for spec in test_specs)
+    return paths
 
 
 @dataclass(frozen=True)
@@ -514,8 +533,8 @@ def _test_developer_instructions(skills_dir: Path, *, implementation_snapshot: b
     return textwrap.dedent(
         f"""
         You are the test agent for one ARC-Bench requirement leaf. Your only persistent changes are
-        the prescribed JavaScript Playwright acceptance-test files, optional matching JSON seed
-        files, and traceability records. Do not implement or
+        the prescribed JavaScript Playwright acceptance-test files, new JSON seed fixtures under
+        {SEED_DIRECTORY}/ when needed, and traceability records. Do not implement or
         modify application behavior. Read the shared design document only to understand project
         structure. It is NOT an acceptance oracle: test assertions must come from the supplied
         leaf and ancestor/dependency YAML, never from architecture choices or future capabilities
@@ -538,10 +557,14 @@ def _test_developer_instructions(skills_dir: Path, *, implementation_snapshot: b
         need not use every supplied module or component. Required Playwright and runner contracts
         still apply.
         {snapshot_description}
+        The seed library is projected from already committed tests and can be newer than the
+        product-code snapshot; use it only to reuse an exact initial state, never to infer
+        implementation behavior or acceptance expectations.
         Keep workspace inspection bounded. By default, after the required Git checks, read only
         {DESIGN_DOCUMENT}, backend/playwright.config.js, backend/src/database/seed_db.js, and
-        backend/src/database/prepare_e2e.js, plus a prior acceptance test only if its setup is
-        needed for this leaf. Do not browse application routes, pages, UI components, migrations,
+        backend/src/database/prepare_e2e.js; list {SEED_DIRECTORY}/ and read candidate JSON
+        files to find an exact reusable initial state. Read a prior acceptance test only if its
+        setup is needed for this leaf. Do not browse application routes, pages, UI components, migrations,
         manifests, or broad file trees to infer test expectations. Open one additional relevant
         file only when a specific unresolved runtime/setup question requires it; explain that
         question briefly before the read. Do not inspect traceability/checkpoint script source or
@@ -552,28 +575,30 @@ def _test_developer_instructions(skills_dir: Path, *, implementation_snapshot: b
         derive expectations from the supplied scenarios. The local backend/playwright.config.js is
         copied from that frozen template. Use page.goto('/') and other relative navigation with
         its configured baseURL; never invent localhost ports, absolute base URLs or BASE_URL fallbacks.
-        For each scenario, compare its GIVEN state with the shared default seed specified by its
-        supplied requirement context. Inspect the frozen backend/src/database/seed_db.js and E2E
-        setup for implementation details, but an incomplete starter seed does not by itself mean
-        the requirement's default seed is unavailable after implementation. Prefer that default
-        whenever it suffices: DO NOT create a separate seed file without a concrete additional or
-        conflicting GIVEN-state prerequisite. When needed, create only the matching `.seed.json`
-        file with a declarative JSON object describing the required initial state. Do not include
-        SQL, executable code, database table names, or implementation IDs. Cases in one test file
-        may use `cases` keyed by exact Playwright test titles. A custom seed replaces the shared
-        default for that case in every current-leaf, local-regression, and global-regression gate.
+        Every test file MUST declare one JSON seed with a line of the form
+        `// ARC_BENCH_SEED: descriptive-name.json`. The runner resolves that basename under
+        {SEED_DIRECTORY}/ and resets the database from it before each Playwright case. The JSON
+        must explicitly contain every initial record needed by this scenario; use {{}} for a
+        genuinely empty initial database. Before creating a file, inspect existing JSON files in
+        {SEED_DIRECTORY}/. Reuse one only if its complete initial state exactly matches this test;
+        otherwise create a new descriptively named JSON file. Never modify an existing seed.
+        Do not put seed data into JS, SQL, the shared seed_db.js, or application code. Keep JSON
+        declarative and task-neutral in shape: no executable code, database table names, or
+        implementation IDs. Cases in one test file may use `cases` keyed by exact Playwright test
+        titles. The declared seed applies in current-leaf, local-regression, and global-regression
+        gates. The implementation agent supplies only the generic JSON-to-database adapter.
         You may also prepare state through supported UI actions where that is faithful and
         repeatable. Do not change the global seed or assert unrelated setup behavior.
         Do not modify package manifests, dependencies, Playwright configuration, or the template.
         The runner manages dependencies and checks discovery against the real app.
         Register exactly one traceability test record per scenario and set its scenario_id.
         When your turn ends, leave no new or modified files outside the prescribed scenario
-        `.spec.js` files, optional matching `.seed.json` files, and their traceability records.
+        `.spec.js` files, newly created files under {SEED_DIRECTORY}/, and their traceability records.
         Delete every temporary file you created,
         including screenshots, logs, debug scripts, and generated reports, before committing or
         responding. Never commit temporary artifacts.
 
-        After checking test discovery in the isolated test workspace, commit the tests, optional
+        After checking test discovery in the isolated test workspace, commit the tests, any new
         seed files, and traceability records as one checkpoint.
         The one-line message must have the form `<requirement-id> (tests): <concise summary>`.
         The tests may fail before implementation; never weaken them to obtain a passing result.
@@ -605,11 +630,13 @@ def _implement_developer_instructions(skills_dir: Path) -> str:
         {_shared_developer_instructions(skills_dir)}
 
         The test agent has already committed immutable acceptance tests for this leaf. Do not edit,
-        delete, rename, bypass, skip, or weaken those tests or their optional seed files. If a
-        custom seed exists, the runner calls `seedScenario(fixture, db)` exported by
-        backend/src/database/seed_db.js after resetting the database, instead of applying the
-        shared default. Implement that adapter against your chosen schema using the supplied db
-        facade; do not edit the fixture or unconditionally reapply the shared seed afterward.
+        delete, rename, bypass, skip, or weaken those tests or their declared JSON seed files.
+        The JSON files under {SEED_DIRECTORY}/ are the ONLY place for scenario starting data.
+        backend/src/database/seed_db.js is JavaScript ONLY for the generic data-import adapter:
+        implement `seedScenario(fixture, db)` against your schema using the supplied db facade.
+        Do not hardcode accounts, documents, repositories, workbooks, values, or other scenario
+        records in JS or product code. Do not invent an implicit shared default or reapply one
+        after the fixture. The runner resets the DB and calls the adapter with each test's JSON.
         The same mapping applies in every gate. During implementation and repair turns,
         you are not permitted to create a git commit. Leave product changes uncommitted until the
         runner independently executes every scenario test and explicitly authorizes a final commit.
@@ -639,12 +666,15 @@ def _test_review_developer_instructions(skills_dir: Path) -> str:
         current and previously completed leaf test and seed files present in this workspace.
         The shared note about requirement YAML appearing in the initial prompt does not apply:
         inspect selected YAML files under review-requirements/ with normal Codex tools.
-        You may edit only the exact current-leaf or previously completed leaf `.spec.js` and
-        `.seed.json` paths present in the workspace, and only
+        You may edit only current-leaf or previously completed leaf `.spec.js` files and their
+        referenced JSON fixtures under {SEED_DIRECTORY}/; you may create a new fixture there
+        when changing a test's declaration, and only
         when you can explain a concrete contradiction in the test's setup, operation, or expected
         result. Do not edit product code, package manifests, lockfiles, Playwright configuration,
         database helpers, tests for future leaves, skills, or traceability. Do not install packages,
-        run checkpoint/runtime-signal skills, or create a git commit. If the tests are valid, leave
+        run checkpoint/runtime-signal skills, or create a git commit. If a JSON seed is shared by
+        other tests, do not alter it in place: create a new fixture and update only the affected
+        test's `ARC_BENCH_SEED` declaration. If the tests are valid, leave
         every file unchanged. Finish with a concise review explaining each test change, or why no
         change was warranted.
         """
@@ -696,7 +726,7 @@ def _review_requirement_files(
                     "ancestor_path": list(item.ancestor_path),
                     "scenario_tests": [
                         {"scenario_id": spec.scenario_id, "scenario_name": spec.scenario_name,
-                         "test_file": spec.test_file, "seed_file": spec.seed_file}
+                         "test_file": spec.test_file}
                         for spec in _scenario_test_specs(item)
                     ],
                 },
@@ -771,7 +801,6 @@ def _module_prompt(
             {
                 "scenario_id": spec.scenario_id,
                 "test_file": spec.test_file,
-                "optional_seed_file": spec.seed_file,
             }
             for spec in test_specs
         ],
@@ -799,18 +828,18 @@ def _module_prompt(
         {current_yaml}
         ```
 
-        Immutable scenario tests and optional JSON seeds created by the test agent:
+        Immutable scenario tests and their declared JSON seeds created or selected by the test agent:
         ```yaml
         {tests_yaml}
         ```
 
         {_implementation_test_policy()}
 
-        Before changing product code, inspect any listed `.seed.json` that exists. Most tests
-        should use the shared default and have no custom file. For a custom file, implement the
-        `seedScenario(fixture, db)` export in backend/src/database/seed_db.js to construct its
-        stated initial state using your storage schema. The runner selects it per test case after
-        resetting the database. Do not hardcode test expectations in the app.
+        Before changing product code, inspect the JSON filename declared by each test's
+        `// ARC_BENCH_SEED: <name>.json` line and its contents under {SEED_DIRECTORY}/.
+        That JSON is the sole source of scenario starting data. Implement only the generic
+        `seedScenario(fixture, db)` import adapter in backend/src/database/seed_db.js for your
+        storage schema. Never put scenario records in JS, and never edit a JSON seed.
 
         Leaf test command:
         ```text
@@ -821,8 +850,8 @@ def _module_prompt(
         After those checks, read README.md, ARCHITECTURE.md, and AGENTS.md in the application workspace for
         task-neutral architecture guidance. Implement the requirement and use the leaf test
         command for diagnostics, but do not commit in this turn; the runner owns the
-        current/local/global gates. Direct Playwright runs do not inject optional custom seed
-        files, so a failure caused only by missing custom setup is not authoritative. Rely on
+        current/local/global gates. Direct Playwright runs do not inject declared JSON seed
+        files, so a failure caused only by missing fixture setup is not authoritative. Rely on
         the runner's seeded gates for final results.
         Preserve earlier behavior; use implementation, tests, and Git history as needed. Do not start a
         long-running server.
@@ -847,7 +876,6 @@ def _test_prompt(
             "scenario_id": spec.scenario_id,
             "scenario_name": spec.scenario_name,
             "test_file": spec.test_file,
-            "optional_seed_file": spec.seed_file,
         }
         for spec in test_specs
     ]
@@ -906,18 +934,21 @@ def _test_prompt(
         ```
 
         Create every listed test file and no other `*.spec.js` file in this leaf's test directory.
-        For each scenario, check whether the default seed described by the supplied requirement
-        context satisfies its GIVEN state. If it does, do not write a separate seed file. An empty
-        or incomplete starter seed_db.js does not by itself justify one: implementation may still
-        need to provide the required default. Only when the GIVEN needs additional or conflicting
-        initial data, create its listed optional `.seed.json` file. Write a declarative JSON object
-        describing only that required state, without SQL, executable code, database table names,
-        or implementation IDs. If cases in one `.spec.js` need different states, use
+        Each test file MUST contain exactly one line `// ARC_BENCH_SEED: <name>.json` and its
+        declared JSON file MUST live under {SEED_DIRECTORY}/. The JSON must explicitly describe
+        the complete initial state needed by that test; use {{}} only for a genuinely empty state.
+        Before writing a new JSON file, inspect existing files in {SEED_DIRECTORY}/ and reuse one
+        only if its entire state exactly matches this test's GIVEN. If none matches, create a new,
+        descriptive filename unrelated to the fixed node/scenario filename. Never edit an old
+        seed file. Put all scenario data in JSON, not JavaScript, SQL, or the implementation.
+        Use declarative JSON without database table names or implementation IDs. If cases in one
+        `.spec.js` need different states, use
         `{{"cases":{{"exact test title":{{...}}}},"default":{{...}}}}`; omit `default` only when
-        every case title is listed. The runner maps each file and case to the same seed in current,
-        local, and global gates. A custom seed replaces rather than merges with the shared default.
-        At the end of this turn, no files or changes outside these listed test files, optional
-        matching seed files, and their traceability records may remain. Delete all temporary files you created, including any
+        every case title is listed. The runner maps each test's declared JSON in current,
+        local, and global gates. There is no implicit shared default.
+        At the end of this turn, no files or changes outside these listed test files, newly
+        created JSON files under {SEED_DIRECTORY}/, and their traceability records may remain.
+        Delete all temporary files you created, including any
         screenshots or debug output, before the commit and final response.
         Each file must use CommonJS `require('@playwright/test')` and contain one or more direct
         `test(...)` cases covering only its matching scenario's GIVEN/WHEN/THEN behavior. Split a
@@ -930,9 +961,9 @@ def _test_prompt(
         label, use getByLabel('...', {{ exact: true }}) to target that control unambiguously.
 
         Inspect backend/src/database/seed_db.js and backend/src/database/prepare_e2e.js in this
-        workspace to understand the available reset mechanism. Keep the other starter reads to
+        workspace to understand the generic import contract, not to infer starting data. Keep the other starter reads to
         the bounded list in your developer instructions unless a specific setup issue requires
-        one additional file. Do not assume data from a prior test or modify the shared seed file.
+        one additional file. Do not assume data from a prior test or modify an existing seed file.
         If a prerequisite is prepared through UI steps, make
         that preparation repeatable on a fresh reset and check its intended state without adding
         unrelated acceptance assertions. If the required UI belongs to the immediately preceding
@@ -985,7 +1016,8 @@ def _test_agent_repair_prompt(
         {feedback}
         ```
 
-        Correct only these prescribed test/optional seed files and their scenario traceability records: {allowed}
+        Correct only these prescribed test files, their seed declarations, newly created JSON
+        files under {SEED_DIRECTORY}/, and their scenario traceability records: {allowed}
         Remove every temporary or out-of-scope file you created, including screenshots and debug
         output. Inspect Git status and the existing checkpoint before editing. If you already
         committed tests that need correction, amend that checkpoint; otherwise create one test
@@ -1032,7 +1064,7 @@ def _test_review_prompt(
         are unavailable. Do not read every YAML or test file by default; select files implicated
         by the report and evidence. Do not assume the test is wrong
         merely because it fails or because the implementation agent says so. Compare each suspect
-        assertion and optional seed with its node's GIVEN -> WHEN -> THEN. Running tests is not
+        assertion and declared JSON seed with its node's GIVEN -> WHEN -> THEN. Running tests is not
         recommended unless the reports and inspected evidence are insufficient; if needed, treat
         your own test results as diagnostic, not as a substitute for the runner's gate. Correct
         only a proven test defect, preserve one file per scenario and at least one direct `test(...)`
@@ -1457,6 +1489,7 @@ def _validate_scenario_tests(
     for spec in test_specs:
         path = output_dir / spec.test_file
         source = path.read_text(encoding="utf-8")
+        _seed_file_for_spec(output_dir, spec)
         if "@playwright/test" not in source:
             raise RuntimeError(f"Playwright import is missing from {spec.test_file}")
         direct_test_cases = re.findall(r"(?m)(?<![\w.])test\s*\(", source)
@@ -1475,27 +1508,20 @@ def _validate_scenario_tests(
                 f"allowed in {spec.test_file}: {forbidden.group(0)}"
             )
 
-    expected_seed_paths = {spec.seed_file for spec in test_specs}
-    actual_seed_paths = {
-        path.relative_to(output_dir).as_posix()
-        for path in leaf_dir.rglob("*.seed.json")
-    } if leaf_dir.is_dir() else set()
-    extra_seed_paths = actual_seed_paths - expected_seed_paths
-    if extra_seed_paths:
-        raise RuntimeError(f"Unmapped scenario seed files for {module.node_id}: {sorted(extra_seed_paths)}")
-    for spec in test_specs:
-        seed_path = output_dir / spec.seed_file
-        if not seed_path.exists() and not seed_path.is_symlink():
-            continue
+    legacy_seeds = sorted(path.relative_to(output_dir).as_posix() for path in leaf_dir.rglob("*.seed.json"))
+    if legacy_seeds:
+        raise RuntimeError(f"Legacy per-scenario seeds are not allowed: {legacy_seeds}")
+    for seed_file in sorted(_scenario_artifact_paths(test_specs, output_dir) - expected_paths):
+        seed_path = output_dir / seed_file
         if seed_path.is_symlink() or not seed_path.is_file():
-            raise RuntimeError(f"Scenario seed must be a regular JSON file: {spec.seed_file}")
+            raise RuntimeError(f"Scenario seed must be a regular JSON file: {seed_file}")
         if seed_path.stat().st_size > 2_000_000:
-            raise RuntimeError(f"Scenario seed exceeds 2 MB: {spec.seed_file}")
+            raise RuntimeError(f"Scenario seed exceeds 2 MB: {seed_file}")
         try:
             payload = json.loads(seed_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-            raise RuntimeError(f"Invalid scenario seed JSON in {spec.seed_file}: {exc}") from exc
-        _validate_scenario_seed_payload(payload, spec.seed_file)
+            raise RuntimeError(f"Invalid scenario seed JSON in {seed_file}: {exc}") from exc
+        _validate_scenario_seed_payload(payload, seed_file)
 
 
 def _validate_scenario_seed_payload(payload: Any, seed_file: str) -> None:
@@ -1518,11 +1544,40 @@ def _validate_scenario_seed_payload(payload: Any, seed_file: str) -> None:
         raise RuntimeError(f"Scenario seed default must be a JSON object: {seed_file}")
 
 
+def _validate_new_test_seeds(agent: IsolatedAgent, test_specs: list[ScenarioTestSpec]) -> None:
+    referenced = _scenario_artifact_paths(test_specs, agent.workspace)
+    changed = agent._changed_files(agent._snapshot())
+    created = {path for path in changed if path.startswith(SEED_DIRECTORY + "/")}
+    unused = created - referenced
+    if unused:
+        raise RuntimeError(f"New JSON seeds are not declared by this leaf's tests: {sorted(unused)}")
+    existing_payloads: dict[str, str] = {}
+    for path in agent.baseline:
+        if path.startswith(SEED_DIRECTORY + "/") and path.endswith(".json"):
+            payload = json.loads((agent.workspace / path).read_text(encoding="utf-8"))
+            existing_payloads[json.dumps(payload, sort_keys=True, ensure_ascii=False)] = path
+    for path in sorted(created):
+        payload = json.loads((agent.workspace / path).read_text(encoding="utf-8"))
+        key = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+        duplicate = existing_payloads.get(key)
+        if duplicate:
+            raise RuntimeError(f"New JSON seed {path} duplicates existing {duplicate}; reuse it")
+        existing_payloads[key] = path
+
+
 def _test_file_hashes(
     output_dir: Path,
     test_specs: list[ScenarioTestSpec],
 ) -> dict[str, str]:
-    return _hash_paths(output_dir, _scenario_artifact_paths(test_specs))
+    return _hash_paths(output_dir, _scenario_artifact_paths(test_specs, output_dir))
+
+
+def _seed_library_hashes(root: Path) -> dict[str, str]:
+    directory = root / SEED_DIRECTORY
+    paths = {path.relative_to(root).as_posix() for path in directory.glob("*.json")}
+    if any((root / path).is_symlink() for path in paths):
+        raise RuntimeError("Scenario seed library contains a symlink")
+    return _hash_paths(root, paths)
 
 
 def _hash_paths(output_dir: Path, relative_paths: set[str]) -> dict[str, str]:
@@ -1542,8 +1597,7 @@ def _protected_test_infrastructure_paths(output_dir: Path) -> set[str]:
     if test_root.is_dir():
         paths.update(
             path.relative_to(output_dir).as_posix()
-            for pattern in ("*.spec.js", "*.seed.json")
-            for path in test_root.rglob(pattern)
+            for path in list(test_root.rglob("*.spec.js")) + list(test_root.rglob("*.json"))
             if path.is_file()
         )
     return paths
@@ -1633,7 +1687,7 @@ def _assert_test_phase_scope(
     test_specs: list[ScenarioTestSpec],
     start_head: str,
 ) -> None:
-    allowed = _scenario_artifact_paths(test_specs)
+    allowed = _scenario_artifact_paths(test_specs, output_dir)
     unexpected = [
         path
         for path in _changed_files(output_dir, start_head)
@@ -2131,19 +2185,17 @@ def _run_scenario_tests(
 
     # Temporary copies live beside their original specs so relative imports work.
     # Each hook names its source file and case for deterministic seed selection.
-    seed_map: dict[str, str | None] = {}
+    seed_map: dict[str, str] = {}
     for spec in test_specs:
-        seed_path = output_dir / spec.seed_file
-        if seed_path.exists() or seed_path.is_symlink():
-            if seed_path.is_symlink() or not seed_path.is_file():
-                raise RuntimeError(f"Scenario seed must be a regular JSON file: {spec.seed_file}")
-            payload = json.loads(seed_path.read_text(encoding="utf-8"))
-            _validate_scenario_seed_payload(payload, spec.seed_file)
-            seed_map[spec.test_file] = Path(spec.seed_file).relative_to("backend").as_posix()
-        else:
-            seed_map[spec.test_file] = None
+        seed_file = _seed_file_for_spec(output_dir, spec)
+        seed_path = output_dir / seed_file
+        if seed_path.is_symlink() or not seed_path.is_file():
+            raise RuntimeError(f"Scenario seed must be a regular JSON file: {seed_file}")
+        payload = json.loads(seed_path.read_text(encoding="utf-8"))
+        _validate_scenario_seed_payload(payload, seed_file)
+        seed_map[spec.test_file] = Path(seed_file).relative_to("backend").as_posix()
         print(f"[codex][seed] test_file={spec.test_file} "
-              f"source={spec.seed_file if seed_map[spec.test_file] else 'shared-default'}", flush=True)
+              f"source={seed_file}", flush=True)
     wrapper_paths: list[Path] = []
     wrapper_to_source: dict[str, str] = {}
     run_env = os.environ.copy()
@@ -2341,8 +2393,8 @@ def _repair_prompt(test_report: str, test_specs: list[ScenarioTestSpec]) -> str:
 
         Diagnose the failure and fix product implementation when needed. The protected tests are: {protected}
         {_implementation_test_policy()}
-        Do not edit tests or seed files and do not commit. Direct Playwright runs do not inject
-        custom seed files; the runner will verify those cases with the correct seed.
+        Do not edit tests or JSON seed files and do not commit. Direct Playwright runs do not inject
+        the declared seed files; the runner will verify those cases with the correct seed.
         Leave the corrected implementation uncommitted for another runner verification.
         """
     ).strip()
@@ -2381,7 +2433,7 @@ def _post_review_repair_prompt(
 
         {regression_notice}
 
-        Re-read the current tests and optional seed files on disk and fix product implementation
+        Re-read the current tests and declared JSON seed files on disk and fix product implementation
         until every case passes. Previously completed leaves whose test or seed files were changed
         by review must also pass:
         {reviewed_prior}
@@ -2651,6 +2703,9 @@ class PreparedLeafTests:
     specs: list[ScenarioTestSpec]
     agent: IsolatedAgent
     future: Future[None]
+    completed_modules: list[RequirementModule]
+    snapshot_revision: str
+    seed_library_hashes: dict[str, str]
 
 
 class LeafTestPipeline:
@@ -2702,10 +2757,13 @@ class LeafTestPipeline:
                                   self.model, _test_developer_instructions(
                                       skills, implementation_snapshot=implementation_snapshot,
                                   ))
+            seed_library_hashes = _seed_library_hashes(workspace)
             print(f"[codex][pipeline] Preparing tests {module.index}/{module.total}: {module.node_id} "
                   f"({len(specs)} scenarios; snapshot={snapshot_revision[:12]}; isolated, deferred promotion)", flush=True)
             future = self.executor.submit(self._generate, module, specs, agent, prompt)
-            self.pending = PreparedLeafTests(module, specs, agent, future)
+            self.pending = PreparedLeafTests(module, specs, agent, future,
+                                             list(completed_modules), snapshot_revision,
+                                             seed_library_hashes)
         except Exception as error:
             if agent is not None:
                 agent.close()
@@ -2727,6 +2785,7 @@ class LeafTestPipeline:
                         return
                     stage = "prefetched_scenario_test_structure_validation"
                     _validate_scenario_tests(agent.workspace, module, specs)
+                    _validate_new_test_seeds(agent, specs)
                     stage = "prefetched_scenario_test_discovery"
                     _validate_playwright_discovery(agent.workspace, specs)
                 except Exception as error:
@@ -2750,12 +2809,21 @@ class LeafTestPipeline:
         finally:
             agent.close()
 
-    def take(self, module: RequirementModule) -> PreparedLeafTests:
+    def take(self, module: RequirementModule, *, _retried: bool = False) -> PreparedLeafTests:
         pending = self.pending
         if pending is None or pending.module != module:
             raise RuntimeError(f"No prefetched tests for next topological leaf {module.node_id}")
         print(f"[codex][pipeline] Awaiting tests for {module.node_id}", flush=True)
         pending.future.result()
+        if pending.seed_library_hashes != _seed_library_hashes(self.output_dir):
+            if _retried:
+                raise RuntimeError(f"Scenario seed library kept changing while preparing {module.node_id}")
+            print(f"[codex][pipeline] Seed library changed during {module.node_id} prefetch; "
+                  "regenerating tests against the current immutable fixtures", flush=True)
+            self.pending = None
+            pending.agent.close()
+            self.start(module, pending.completed_modules, pending.snapshot_revision)
+            return self.take(module, _retried=True)
         self.pending = None
         return pending
 
@@ -2863,6 +2931,7 @@ def implement_modules(
                 phase="test",
             )
             _validate_scenario_tests(output_dir, module, test_specs)
+            allowed_test_files = _scenario_artifact_paths(test_specs, output_dir)
             _set_failure_context(
                 stage="scenario_test_discovery",
                 node_id=module.node_id,
@@ -3060,7 +3129,7 @@ def implement_modules(
                 review_allowed_files = {
                     path
                     for item in [*completed_modules, module]
-                    for path in _scenario_artifact_paths(_scenario_test_specs(item))
+                    for path in _scenario_artifact_paths(_scenario_test_specs(item), output_dir)
                 }
                 review_before = _workspace_hashes(output_dir)
                 review_workspace = prepare_agent_workspace(
@@ -3095,16 +3164,22 @@ def implement_modules(
                     phase="test",
                 )
                 review_after = _workspace_hashes(output_dir)
-                _assert_review_scope(review_before, review_after, review_allowed_files)
+                review_allowed_after = {
+                    path
+                    for item in [*completed_modules, module]
+                    for path in _scenario_artifact_paths(_scenario_test_specs(item), output_dir)
+                }
+                review_scope = review_allowed_files | review_allowed_after
+                _assert_review_scope(review_before, review_after, review_scope)
                 _assert_protected_test_infrastructure(
                     output_dir,
                     protected_infrastructure,
-                    allowed_changes=review_allowed_files,
+                    allowed_changes=review_scope,
                 )
                 _validate_scenario_tests(output_dir, module, test_specs)
                 _validate_playwright_discovery(output_dir, test_specs)
                 reviewed_paths = {
-                    path for path in review_allowed_files
+                    path for path in review_scope
                     if review_before.get(path, "<absent>") != review_after.get(path, "<absent>")
                 }
                 print(
@@ -3113,7 +3188,7 @@ def implement_modules(
                 )
                 newly_reviewed = [
                     item for item in completed_modules
-                    if reviewed_paths & _scenario_artifact_paths(_scenario_test_specs(item))
+                    if reviewed_paths & _scenario_artifact_paths(_scenario_test_specs(item), output_dir)
                 ]
                 for reviewed_module in newly_reviewed:
                     reviewed_specs = _scenario_test_specs(reviewed_module)

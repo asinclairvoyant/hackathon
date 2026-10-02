@@ -11,7 +11,7 @@
 | 位置 | 可复用能力 | 需要在实际需求出现后补充的内容 |
 | --- | --- | --- |
 | `backend/src/app.js`, `backend/src/routes/`, `backend/src/core/serve_frontend.js` | 无数据库副作用的 Express 组装、路由登记、健康检查、API 404、静态资源与 SPA 回退、统一错误处理 | 根据需求新增的业务路由 |
-| `backend/src/index.js` | 数据库初始化和默认 seed 成功后才监听端口 | 不应在导入 `app.js` 时额外写入数据库 |
+| `backend/src/index.js` | 数据库初始化和无内置数据的兼容 seed 入口成功后才监听端口 | 不应在导入 `app.js` 时额外写入数据库 |
 | `backend/src/platform/` | HTTP 错误与异步路由包装、输入规范化与累积错误、授权决策及动作结果、Cookie、分页 | 具体校验条件、动作名和授权规则 |
 | `backend/src/database/` | SQLite 连接、事务、隔离测试数据库、种子入口、迁移执行器 | 表结构、迁移和实际种子记录 |
 | `frontend/src/api/` | 同源 `/api` 客户端、类型化请求包装与可读错误消息 | 请求函数和响应类型 |
@@ -25,7 +25,7 @@
 
 1. 先从当前获准阅读的需求提取可观察的状态、操作、输入、持久化要求和访问条件。只处理当前叶子及其已给出的前置上下文。
 2. 在 `backend/src/routes/index.js` 登记需求派生的路由。让路由处理器负责把 HTTP 请求转换成服务调用，并把结果转换成响应。需要跨页面或跨接口保持一致的规则，放在功能服务中；纯计算可以提取为独立函数。`app.js` 保持纯组装，不在导入时初始化或 seed 数据库。新增目录按实际功能命名，不预设统一产品模型。
-3. 为需要持久化的新事实添加迁移，并在 `backend/src/database/migrations/index.js` 登记。唯一的 `migration_runner.js` 同时接受 `{id, up}` 与简单的 `{id, statements}`，使用同一事务和历史表；迁移 ID 必须唯一且稳定，已应用的迁移保持不变。多记录修改使用同一个数据库事务。`backend/src/database/seed_db.js` 是种子入口，具体记录只能由实际需求决定。
+3. 为需要持久化的新事实添加迁移，并在 `backend/src/database/migrations/index.js` 登记。唯一的 `migration_runner.js` 同时接受 `{id, up}` 与简单的 `{id, statements}`，使用同一事务和历史表；迁移 ID 必须唯一且稳定，已应用的迁移保持不变。多记录修改使用同一个数据库事务。E2E 起始数据只放在 `backend/test-e2e/seeds/*.json`；`backend/src/database/seed_db.js` 只实现通用 JSON 入库适配，不硬编码场景记录。
 4. 当操作需要访问控制时，在服务边界根据当前用户、操作和目标对象作决定。`assertAllowed` 只执行传入的决策函数，不附带任何预定义权限。`createValidation` 可在实际交互需要时累积字段错误，具体校验条件和反馈由需求决定。
 5. 页面通过 `frontend/src/api/` 获取服务端数据，使用 `frontend/src/ui/` 的基础件组合界面。数据的名称、可访问标签、按钮动作、导航路径和刷新后的结果必须来自实际需求。`useAsyncResource` 的 `key` 在资源标识变化时同步变化。
 6. 检查当前需求的验收测试以及受影响的既有行为。持久化结果应在重新读取后仍正确；被拒绝的操作应保留原状态。不要通过修改测试或预置任务答案来获得通过结果。

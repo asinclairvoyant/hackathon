@@ -307,14 +307,20 @@ def prepare_agent_workspace(
         if role == "test-review":
             paths = {
                 path for path in paths
-                if not (path.startswith("backend/test-e2e/requirements/")
-                        and path.endswith((".spec.js", ".seed.json"))
+                if not ((path.startswith("backend/test-e2e/requirements/") and path.endswith((".spec.js", ".json"))
+                         or path.startswith("backend/test-e2e/seeds/") and path.endswith(".json"))
                         and path not in test_files)
             }
     for relative in sorted(paths):
         source = source_dir / relative
         if source.is_file() and not _raw_requirement(source, requirements_dir):
             _copy_file(source, workspace / relative)
+    if role == "test":
+        # Prior JSON fixtures are reusable even when the product-code snapshot
+        # intentionally lags two leaves. Never project newer implementation.
+        for relative in sorted(git_files(output_dir)):
+            if relative.startswith("backend/test-e2e/seeds/") and relative.endswith(".json"):
+                _copy_file(output_dir / relative, workspace / relative)
     if review_yaml_files is not None:
         if role != "test-review":
             raise RuntimeError("Only test reviewers may receive projected requirement YAML")
@@ -457,7 +463,16 @@ class IsolatedAgent:
         changed = {path for path in self.baseline.keys() | current.keys() if self.baseline.get(path) != current.get(path)}
         if self.role in {"test", "test-review", "design", "design-review"}:
             allowed = self.test_files
-            unexpected = {path for path in changed if path not in allowed and not (self.role == "test" and (path.startswith(".arc/traceability/") or path == ".gitignore"))}
+            def new_seed(path: str) -> bool:
+                return (self.role in {"test", "test-review"}
+                        and path.startswith("backend/test-e2e/seeds/") and path.endswith(".json")
+                        and path not in self.baseline and path in current)
+
+            unexpected = {path for path in changed if path not in allowed and not new_seed(path)
+                          and not (self.role == "test" and (path.startswith(".arc/traceability/") or path == ".gitignore"))}
+            if self.role == "test":
+                unexpected.update(path for path in changed if path.startswith("backend/test-e2e/seeds/")
+                                  and path in self.baseline)
             if unexpected:
                 raise RuntimeError(f"{self.role} agent modified files outside its leaf scope: {sorted(unexpected)}")
         elif self.role == "implement" and DESIGN_DOCUMENT in changed:
@@ -505,6 +520,11 @@ class IsolatedAgent:
                     raise RuntimeError(f"Traceability synchronization rejects destination symlink: {target}")
                 _merge_test_traceability(source, target)
             else:
+                if (self.role == "test" and relative.startswith("backend/test-e2e/seeds/")
+                        and relative not in self.baseline and target.exists()):
+                    if target.read_bytes() == source.read_bytes():
+                        continue
+                    raise RuntimeError(f"New seed filename collides with an existing fixture: {relative}")
                 _copy_file(source, target)
         self.baseline = current
         self.pending_snapshot = None
@@ -515,7 +535,7 @@ class IsolatedAgent:
             raise RuntimeError("Cannot refresh an agent with unpromoted changes")
         output_files = git_files(self.output_dir)
         for relative in sorted(git_files(self.workspace) - output_files):
-            if relative.startswith("backend/test-e2e/") and relative.endswith((".spec.js", ".seed.json")):
+            if relative.startswith("backend/test-e2e/") and relative.endswith((".spec.js", ".json")):
                 (self.workspace / relative).unlink(missing_ok=True)
         for relative in sorted(output_files):
             source = self.output_dir / relative

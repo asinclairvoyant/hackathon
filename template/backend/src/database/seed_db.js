@@ -1,22 +1,19 @@
 const { closeDb } = require('./init_db');
-const { withTransaction } = require('./db_runtime');
 
 async function seedDatabase() {
-  return withTransaction(async ({ run, get, all, exec }) => {
-    void run;
-    void get;
-    void all;
-    void exec;
+  // Kept for generic tooling compatibility. Scenario records must not live here.
+}
 
-    /**
-     * Guide model instructions:
-     * 1. Use INSERT OR IGNORE / INSERT OR REPLACE / UPSERT semantics so repeated seeding is safe.
-     * 2. Seed parent tables before child tables and keep fixtures minimal.
-     * 3. Reuse this entrypoint from tests and dev scripts instead of duplicating insert logic in many files.
-     * 4. If a test needs DB state, create an isolated test DB with `createTestDatabaseHarness()` from `test_harness.js`,
-     *    seed only the rows needed by that suite, then clean the test DB up in teardown.
-     */
-  });
+// E2E starting records live only in test-e2e/seeds/*.json. Implement agents may
+// extend this adapter for the chosen schema, but must not put fixture data here.
+async function seedScenario(fixture, db) {
+  if (!fixture || typeof fixture !== 'object' || Array.isArray(fixture)) {
+    throw new TypeError('Scenario seed fixture must be a JSON object');
+  }
+  if (Object.keys(fixture).length > 0) {
+    throw new Error('Implement the generic JSON seed adapter for this schema');
+  }
+  void db;
 }
 
 if (require.main === module) {
@@ -31,3 +28,4 @@ if (require.main === module) {
 module.exports = seedDatabase;
 module.exports.seedDatabase = seedDatabase;
 module.exports.seed = seedDatabase;
+module.exports.seedScenario = seedScenario;

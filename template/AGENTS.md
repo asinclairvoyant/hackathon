@@ -12,6 +12,9 @@ components focused on presentation. Reuse `backend/src/platform`,
 Register new HTTP routes through `backend/src/routes/index.js`; keep `app.js` free of
 database initialization and seed side effects. Add schema migrations only through
 `backend/src/database/migrations/index.js` and its single transaction runner.
+For acceptance tests, keep starting records in `backend/test-e2e/seeds/*.json`.
+`backend/src/database/seed_db.js` may translate that JSON into the chosen schema,
+but must not contain scenario-specific records.
 Import shared UI components through `frontend/src/ui`; do not create a parallel
 component library just because an optional public package is present.
 The scaffold and public component libraries are optional building blocks; using every supplied

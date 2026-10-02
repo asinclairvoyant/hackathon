@@ -13,11 +13,13 @@ but no task must use every supplied module or component.
 - `frontend/`: React, Vite, Tailwind, Vitest, and frontend tests.
 - `backend/`: Express, SQLite runtime helpers, backend Vitest tests, and Playwright E2E tests.
 - `backend/src/app.js`: side-effect-free Express assembly: route registration, API 404, SPA hosting, and error handling.
-- `backend/src/index.js`: waits for database initialization and default seeding before listening.
+- `backend/src/index.js`: waits for database initialization and the data-free compatibility seed entrypoint before listening.
 - `backend/src/routes/`: generic health route and a registry for requirement-derived routes.
 - `backend/src/core/serve_frontend.js`: compiled frontend hosting and SPA fallback.
 - `backend/src/platform/`: task-neutral HTTP, validation, authorization, and pagination helpers.
 - `backend/src/database/migration_runner.js` and `migrations/index.js`: one ordered, transactional migration path.
+- `backend/test-e2e/seeds/*.json`: declarative E2E starting states; tests choose a file with `// ARC_BENCH_SEED: <name>.json`.
+- `backend/src/database/seed_db.js`: generic JSON-to-database import adapter, never a store of scenario records.
 - `frontend/src/ui/`: the single public set of accessible, task-neutral interface primitives.
 - `frontend/src/hooks/`: reusable client state helpers.
 - `frontend/src/permissions/`: display helpers for server-computed action results.
@@ -94,7 +96,7 @@ cd ../backend
 npm run start
 ```
 
-The backend listens on `PORT` when set, otherwise it uses the template port configured by ARC. It does not accept requests until schema initialization and default seeding succeed. Importing `app.js` alone never seeds data; isolated E2E tests control their own reset and seed lifecycle. After startup, the backend serves the compiled frontend and API routes from the same origin.
+The backend listens on `PORT` when set, otherwise it uses the template port configured by ARC. It does not accept requests until schema initialization and the data-free compatibility seed entrypoint succeed. Neither startup nor importing `app.js` embeds scenario records; isolated E2E tests control their own reset and JSON-seed lifecycle. After startup, the backend serves the compiled frontend and API routes from the same origin.
 
 Health check:
 
@@ -155,7 +157,7 @@ npm run test:all
 - Runtime database helpers live under `backend/src/database`.
 - The default database file is `database.db`, unless `ARC_DB_FILE` or `DATABASE_FILE` is set.
 - Test helpers create isolated SQLite files under `.arc-test-db`.
-- `npm run db:seed` runs the template seed entrypoint.
+- `npm run db:seed` runs the compatibility seed entrypoint, which contains no scenario data.
 - `npm run db:prepare:e2e` prepares an isolated E2E database.
 - Migrations are registered in `backend/src/database/migrations/index.js`. Each migration has a stable ID and either an `up` function or a list of SQL `statements`; both use the same runner and history table.
 
