@@ -507,12 +507,14 @@ class DesignPhaseTests(unittest.TestCase):
             agent._changed_files({**agent.baseline, "docs/architecture-1-2.md": "revised"})
         self.assertEqual(agent._changed_files({**agent.baseline, "backend/src/app.js": "new"}),
                          {"backend/src/app.js"})
+        self.assertEqual(agent._changed_files({**agent.baseline, ".gitignore": "new"}),
+                         {".gitignore"})
         for protected in (
             "backend/playwright.config.js", "backend/src/database/prepare_e2e.js",
             "backend/src/database/test_harness.js", "backend/test-e2e/helpers/setup.js",
             "backend/test-e2e/requirements/req_1/scenario.spec.js",
             "backend/test-e2e/seeds/example.json", ".codex/skills/checkpoint/SKILL.md",
-            ".gitignore", "requirements/requirements.yaml",
+            "requirements/requirements.yaml",
         ):
             with self.subTest(protected=protected), self.assertRaises(main.AgentScopeViolation) as raised:
                 agent._changed_files({**agent.baseline, protected: "changed"})
@@ -2185,6 +2187,22 @@ class KernelIsolationTests(unittest.TestCase):
             agent.run("restore protected file")
             self.assertFalse((agent.output_dir / test_path).exists())
             self.assertEqual((agent.output_dir / product_path).read_text(), "implementation\n")
+
+    def test_edited_gitignore_cannot_hide_new_protected_test(self):
+        with tempfile.TemporaryDirectory() as directory:
+            agent, test_path = self.staged_agent(directory)
+            agent.role = "implement"
+            (agent.workspace / ".gitignore").write_text("backend/test-e2e/\n")
+            hidden = agent.workspace / test_path
+            hidden.parent.mkdir(parents=True, exist_ok=True)
+            hidden.write_text("test('hidden',()=>{});\n")
+            ignored = subprocess.run(["git", "check-ignore", test_path], cwd=agent.workspace,
+                                     capture_output=True, text=True)
+            self.assertEqual(ignored.returncode, 0)
+            snapshot = agent._snapshot()
+            self.assertIn(test_path, snapshot)
+            with self.assertRaises(main.AgentScopeViolation):
+                agent._changed_files(snapshot)
 
     def test_prefetch_detects_tampering_before_import(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -41,8 +41,35 @@ def _implement_protected_path(path: str) -> bool:
         or path == DESIGN_DOCUMENT
         or (path.startswith("docs/architecture-") and path.endswith(".md"))
         or path.startswith(("backend/test-e2e/", "requirements/", ".codex/"))
-        or name in {"requirements.yaml", "requirements.yml", ".gitignore"}
+        or name in {"requirements.yaml", "requirements.yml"}
     )
+
+
+def _implement_protected_workspace_files(workspace: Path) -> set[str]:
+    """See protected files even if an edited .gitignore hides them from Git."""
+    protected: set[str] = set()
+    for directory in ("backend/test-e2e", "requirements", ".codex"):
+        root = workspace / directory
+        if not root.is_dir():
+            continue
+        protected.update(
+            path.relative_to(workspace).as_posix()
+            for path in root.rglob("*")
+            if path.is_file() or path.is_symlink()
+        )
+    for relative in (*IMPLEMENT_PROTECTED_INFRASTRUCTURE, DESIGN_DOCUMENT,
+                     "requirements.yaml", "requirements.yml"):
+        path = workspace / relative
+        if path.is_file() or path.is_symlink():
+            protected.add(relative)
+    docs = workspace / "docs"
+    if docs.is_dir():
+        protected.update(
+            path.relative_to(workspace).as_posix()
+            for path in docs.glob("architecture-*.md")
+            if path.is_file() or path.is_symlink()
+        )
+    return protected
 
 
 def enforce_landlock(workspace: Path, dependency_roots: list[Path]) -> None:
@@ -439,7 +466,10 @@ class IsolatedAgent:
 
     def _snapshot(self) -> dict[str, str]:
         hashes: dict[str, str] = {}
-        for relative in git_files(self.workspace):
+        paths = git_files(self.workspace)
+        if self.role == "implement":
+            paths.update(_implement_protected_workspace_files(self.workspace))
+        for relative in paths:
             path = self.workspace / relative
             if path.is_symlink() or any(parent.is_symlink() for parent in path.parents):
                 raise RuntimeError(f"Agent workspace rejects symlink: {relative}")
