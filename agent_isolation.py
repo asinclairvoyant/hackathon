@@ -21,6 +21,28 @@ from types import SimpleNamespace
 from typing import Any
 
 DESIGN_DOCUMENT = "docs/architecture.md"
+IMPLEMENT_PROTECTED_INFRASTRUCTURE = (
+    "backend/playwright.config.js",
+    "backend/src/database/prepare_e2e.js",
+    "backend/src/database/test_harness.js",
+)
+
+
+class AgentScopeViolation(RuntimeError):
+    def __init__(self, role: str, paths: list[str]):
+        self.paths = tuple(paths)
+        super().__init__(f"{role} agent modified read-only files outside its allowed scope: {list(self.paths)}")
+
+
+def _implement_protected_path(path: str) -> bool:
+    name = Path(path).name.lower()
+    return (
+        path in IMPLEMENT_PROTECTED_INFRASTRUCTURE
+        or path == DESIGN_DOCUMENT
+        or (path.startswith("docs/architecture-") and path.endswith(".md"))
+        or path.startswith(("backend/test-e2e/", "requirements/", ".codex/"))
+        or name in {"requirements.yaml", "requirements.yml", ".gitignore"}
+    )
 
 
 def enforce_landlock(workspace: Path, dependency_roots: list[Path]) -> None:
@@ -476,12 +498,9 @@ class IsolatedAgent:
             if unexpected:
                 raise RuntimeError(f"{self.role} agent modified files outside its leaf scope: {sorted(unexpected)}")
         elif self.role == "implement":
-            changed_designs = sorted(
-                path for path in changed
-                if path == DESIGN_DOCUMENT or (path.startswith("docs/architecture-") and path.endswith(".md"))
-            )
-            if changed_designs:
-                raise RuntimeError(f"Implementation agent modified read-only design document: {changed_designs}")
+            forbidden = sorted(path for path in changed if _implement_protected_path(path))
+            if forbidden:
+                raise AgentScopeViolation("implement", forbidden)
         elif self.role == "final-review":
             def permitted(path: str) -> bool:
                 if path == "requirements.yaml" or path.startswith("requirements/"):

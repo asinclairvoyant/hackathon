@@ -505,13 +505,62 @@ class DesignPhaseTests(unittest.TestCase):
             agent._changed_files({**agent.baseline, main.DESIGN_DOCUMENT: "revised"})
         with self.assertRaisesRegex(RuntimeError, "read-only"):
             agent._changed_files({**agent.baseline, "docs/architecture-1-2.md": "revised"})
+        self.assertEqual(agent._changed_files({**agent.baseline, "backend/src/app.js": "new"}),
+                         {"backend/src/app.js"})
+        for protected in (
+            "backend/playwright.config.js", "backend/src/database/prepare_e2e.js",
+            "backend/src/database/test_harness.js", "backend/test-e2e/helpers/setup.js",
+            "backend/test-e2e/requirements/req_1/scenario.spec.js",
+            "backend/test-e2e/seeds/example.json", ".codex/skills/checkpoint/SKILL.md",
+            ".gitignore", "requirements/requirements.yaml",
+        ):
+            with self.subTest(protected=protected), self.assertRaises(main.AgentScopeViolation) as raised:
+                agent._changed_files({**agent.baseline, protected: "changed"})
+            self.assertIn(protected, raised.exception.paths)
         agent.role = "design-review"
         with self.assertRaisesRegex(RuntimeError, "outside its leaf scope"):
             agent._changed_files({**agent.baseline, "README.md": "revised"})
 
 
 class FinalReviewTests(unittest.TestCase):
-    def test_no_issues_ends_without_repair_tests_or_commit(self):
+    @staticmethod
+    def write_stage_requirements(requirements: Path) -> None:
+        requirements.mkdir(exist_ok=True)
+        (requirements / "requirements.yaml").write_text(yaml.safe_dump({
+            "id": "ROOT",
+            "children": [{"id": "REQ-1", "scenarios": [{"name": "flow", "steps": []}]}],
+        }))
+
+    def test_audit_scope_requires_nonleaf_leaf_and_scenario_coverage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            requirements = Path(directory)
+            (requirements / "requirements.yaml").write_text(yaml.safe_dump({
+                "id": "ROOT", "children": [{
+                    "id": "REQ-1", "description": "parent contract", "children": [
+                        {"id": "REQ-1-1", "scenarios": [{"name": "first"}, {"name": "second"}]},
+                    ],
+                }],
+            }))
+            scope = main._final_review_scopes(requirements)[0]
+            self.assertEqual(scope.node_ids, ("REQ-1", "REQ-1-1"))
+            self.assertEqual(scope.scenario_ids, ("REQ-1-1-SCN-1", "REQ-1-1-SCN-2"))
+            last_leaf_only = (
+                "NODE_CHECK: REQ-1-1 | PASS | leaf code found\n"
+                "SCENARIO_CHECK: REQ-1-1-SCN-1 | PASS | test passed\n"
+                "FINAL_REVIEW_AUDIT: NO_ISSUES"
+            )
+            with self.assertRaisesRegex(RuntimeError, "missing=.*REQ-1"):
+                main._validate_final_review_audit(last_leaf_only, scope)
+            complete = (
+                "NODE_CHECK: REQ-1 | PASS | parent rule enforced\n"
+                "NODE_CHECK: REQ-1-1 | PASS | leaf behavior observed\n"
+                "SCENARIO_CHECK: REQ-1-1-SCN-1 | PASS | first flow observed\n"
+                "SCENARIO_CHECK: REQ-1-1-SCN-2 | PASS | second flow observed\n"
+                "FINAL_REVIEW_AUDIT: NO_ISSUES"
+            )
+            self.assertEqual(main._validate_final_review_audit(complete, scope), "NO_ISSUES")
+
+    def test_multiple_top_level_requirements_use_one_review_session(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             requirements = root / "requirements"
@@ -520,7 +569,192 @@ class FinalReviewTests(unittest.TestCase):
             requirements.mkdir()
             output.mkdir()
             workspace.mkdir()
-            (requirements / "requirements.yaml").write_text("id: ROOT\n")
+            (requirements / "requirements.yaml").write_text(yaml.safe_dump({
+                "id": "ROOT", "children": [
+                    {"id": "REQ-1", "children": [
+                        {"id": "REQ-1-1", "scenarios": [{"name": "first"}]},
+                    ]},
+                    {"id": "REQ-2", "scenarios": [{"name": "second"}]},
+                ],
+            }))
+            modules = main.load_root_modules(requirements)
+            events = []
+
+            class ReviewAgent:
+                def __init__(self, *args, **kwargs):
+                    events.append("session-start")
+                    self.baseline = {}
+                    self.pending_snapshot = None
+
+                def run(self, prompt, *, sync=True):
+                    self.pending_snapshot = self.baseline
+                    if "satisfies REQ-1," in prompt:
+                        events.append("REQ-1")
+                        response = (
+                            "NODE_CHECK: REQ-1 | PASS | parent rule checked\n"
+                            "NODE_CHECK: REQ-1-1 | PASS | leaf behavior checked\n"
+                            "SCENARIO_CHECK: REQ-1-1-SCN-1 | PASS | first flow checked\n"
+                        )
+                    else:
+                        events.append("REQ-2")
+                        response = (
+                            "NODE_CHECK: REQ-2 | PASS | second behavior checked\n"
+                            "SCENARIO_CHECK: REQ-2-SCN-1 | PASS | second flow checked\n"
+                        )
+                    return SimpleNamespace(error=None, final_response=response + "FINAL_REVIEW_AUDIT: NO_ISSUES")
+
+                def retry_unpromoted_final_review_turn(self):
+                    self.pending_snapshot = None
+
+                def close(self):
+                    events.append("session-close")
+
+            with patch.object(main, "prepare_agent_workspace", return_value=workspace), \
+                 patch.object(main, "IsolatedAgent", ReviewAgent), \
+                 patch.object(main, "_run_scenario_tests") as tests, \
+                 patch.object(main, "_run_checkpoint") as checkpoint, \
+                 patch("sys.stdout", new_callable=io.StringIO) as log:
+                main._run_final_review_phase(requirements, output, modules, root, None)
+            self.assertEqual(events, ["session-start", "REQ-1", "REQ-2", "session-close"])
+            for scope in ("REQ-1", "REQ-2"):
+                self.assertTrue(any(
+                    "[audit-complete]" in line and f"scope={scope}" in line
+                    and "attempt=1/2" in line and "verdict=NO_ISSUES" in line
+                    for line in log.getvalue().splitlines()
+                ))
+            tests.assert_not_called()
+            checkpoint.assert_not_called()
+
+    def test_invalid_audit_is_retried_once_then_next_top_level_is_audited(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            requirements = root / "requirements"
+            output = root / "output"
+            workspace = root / "workspace"
+            requirements.mkdir()
+            output.mkdir()
+            workspace.mkdir()
+            (requirements / "requirements.yaml").write_text(yaml.safe_dump({
+                "id": "ROOT", "children": [
+                    {"id": "REQ-1", "children": [
+                        {"id": "REQ-1-1", "scenarios": [{"name": "first"}]},
+                    ]},
+                    {"id": "REQ-2", "scenarios": [{"name": "second"}]},
+                ],
+            }))
+            turns = []
+
+            class ReviewAgent:
+                def __init__(self, *args, **kwargs):
+                    self.baseline = {}
+                    self.pending_snapshot = None
+
+                def run(self, prompt, *, sync=True):
+                    self.pending_snapshot = self.baseline
+                    if "failed runner validation" in prompt:
+                        turns.append("REQ-1-retry")
+                        assert "missing=" in prompt
+                        response = (
+                            "NODE_CHECK: REQ-1-1 | PASS | only leaf checked\n"
+                            "SCENARIO_CHECK: REQ-1-1-SCN-1 | PASS | first flow checked\n"
+                        )
+                    elif "satisfies REQ-1," in prompt:
+                        turns.append("REQ-1-first")
+                        response = (
+                            "NODE_CHECK: REQ-1-1 | PASS | only leaf checked\n"
+                            "SCENARIO_CHECK: REQ-1-1-SCN-1 | PASS | first flow checked\n"
+                        )
+                    else:
+                        turns.append("REQ-2-first")
+                        response = (
+                            "NODE_CHECK: REQ-2 | PASS | second node checked\n"
+                            "SCENARIO_CHECK: REQ-2-SCN-1 | PASS | second flow checked\n"
+                        )
+                    return SimpleNamespace(error=None, final_response=response + "FINAL_REVIEW_AUDIT: NO_ISSUES")
+
+                def retry_unpromoted_final_review_turn(self):
+                    self.pending_snapshot = None
+
+                def close(self):
+                    pass
+
+            with patch.object(main, "prepare_agent_workspace", return_value=workspace), \
+                 patch.object(main, "IsolatedAgent", ReviewAgent), \
+                 patch.object(main, "_run_scenario_tests") as tests, \
+                 patch("sys.stdout", new_callable=io.StringIO) as stdout, \
+                 patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                main._run_final_review_phase(
+                    requirements, output, main.load_root_modules(requirements), root, None,
+                )
+            self.assertEqual(turns, ["REQ-1-first", "REQ-1-retry", "REQ-2-first"])
+            self.assertIn("scope=REQ-1 moving_to_next_scope=true", stdout.getvalue())
+            self.assertTrue(any(
+                "[audit-complete]" in line and "scope=REQ-2" in line
+                and "attempt=1/2" in line and "verdict=NO_ISSUES" in line
+                for line in stdout.getvalue().splitlines()
+            ))
+            self.assertIn("unresolved=['REQ-1']", stderr.getvalue())
+            self.assertNotIn("All top-level requirements audited: NO_ISSUES", stdout.getvalue())
+            tests.assert_not_called()
+
+    def test_audit_correction_is_accepted_in_same_session(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            requirements = root / "requirements"
+            output = root / "output"
+            workspace = root / "workspace"
+            self.write_stage_requirements(requirements)
+            output.mkdir()
+            workspace.mkdir()
+            prompts = []
+
+            class ReviewAgent:
+                def __init__(self, *args, **kwargs):
+                    self.baseline = {}
+                    self.pending_snapshot = None
+
+                def run(self, prompt, *, sync=True):
+                    prompts.append(prompt)
+                    self.pending_snapshot = self.baseline
+                    if len(prompts) == 1:
+                        return SimpleNamespace(error=None, final_response=(
+                            "NODE_CHECK: REQ-1 | PASS | node checked\n"
+                            "FINAL_REVIEW_AUDIT: NO_ISSUES"
+                        ))
+                    return SimpleNamespace(error=None, final_response=(
+                        "NODE_CHECK: REQ-1 | PASS | node checked\n"
+                        "SCENARIO_CHECK: REQ-1-SCN-1 | PASS | scenario checked\n"
+                        "FINAL_REVIEW_AUDIT: NO_ISSUES"
+                    ))
+
+                def retry_unpromoted_final_review_turn(self):
+                    self.pending_snapshot = None
+
+                def close(self):
+                    pass
+
+            with patch.object(main, "prepare_agent_workspace", return_value=workspace), \
+                 patch.object(main, "IsolatedAgent", ReviewAgent), \
+                 patch("sys.stdout", new_callable=io.StringIO) as stdout, \
+                 patch("sys.stderr", new_callable=io.StringIO):
+                main._run_final_review_phase(requirements, output, [leaf("REQ-1")], root, None)
+            self.assertEqual(len(prompts), 2)
+            self.assertIn("REQ-1-SCN-1", prompts[1])
+            self.assertTrue(any(
+                "[audit-complete]" in line and "attempt=2/2" in line
+                and "verdict=NO_ISSUES" in line
+                for line in stdout.getvalue().splitlines()
+            ))
+
+    def test_no_issues_ends_without_repair_tests_or_commit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            requirements = root / "requirements"
+            output = root / "output"
+            workspace = root / "workspace"
+            self.write_stage_requirements(requirements)
+            output.mkdir()
+            workspace.mkdir()
             turns = []
 
             class NoIssuesAgent:
@@ -533,8 +767,15 @@ class FinalReviewTests(unittest.TestCase):
                     self.pending_snapshot = self.baseline
                     return SimpleNamespace(
                         error=None,
-                        final_response="No gaps found.\nFINAL_REVIEW_AUDIT: NO_ISSUES",
+                        final_response=(
+                            "NODE_CHECK: REQ-1 | PASS | endpoint and UI match YAML\n"
+                            "SCENARIO_CHECK: REQ-1-SCN-1 | PASS | scenario behavior verified\n"
+                            "FINAL_REVIEW_AUDIT: NO_ISSUES"
+                        ),
                     )
+
+                def retry_unpromoted_final_review_turn(self):
+                    self.pending_snapshot = None
 
                 def close(self):
                     pass
@@ -587,10 +828,9 @@ class FinalReviewTests(unittest.TestCase):
             requirements = root / "requirements"
             output = root / "output"
             workspace = root / "workspace"
-            requirements.mkdir()
+            self.write_stage_requirements(requirements)
             output.mkdir()
             workspace.mkdir()
-            (requirements / "requirements.yaml").write_text("id: ROOT\n")
 
             class BrokenAgent:
                 def __init__(self, *args, **kwargs):
@@ -617,10 +857,9 @@ class FinalReviewTests(unittest.TestCase):
             requirements = root / "requirements"
             output = root / "output"
             workspace = root / "workspace"
-            requirements.mkdir()
+            self.write_stage_requirements(requirements)
             output.mkdir()
             workspace.mkdir()
-            (requirements / "requirements.yaml").write_text("id: ROOT\n")
             events = []
 
             class ReviewAgent:
@@ -634,7 +873,11 @@ class FinalReviewTests(unittest.TestCase):
                     if not self.authorize_commit and self.pending_snapshot is None and not events:
                         events.append("audit")
                         self.pending_snapshot = self.baseline
-                        return SimpleNamespace(error=None, final_response="REQ-1 SCN-1: missing result")
+                        return SimpleNamespace(error=None, final_response=(
+                            "NODE_CHECK: REQ-1 | ISSUE | missing result\n"
+                            "SCENARIO_CHECK: REQ-1-SCN-1 | ISSUE | result not observable\n"
+                            "FINAL_REVIEW_AUDIT: ISSUES_FOUND"
+                        ))
                     if self.authorize_commit:
                         events.append("commit")
                         self.commit_message = "Final review: verify current stage"
@@ -1912,6 +2155,37 @@ class KernelIsolationTests(unittest.TestCase):
             self.assertTrue((agent.output_dir / test_path).is_file())
             self.assertFalse((agent.output_dir / "signin_tmp.png").exists())
 
+    def test_implementation_scope_error_never_promotes_forbidden_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            agent, test_path = self.staged_agent(directory)
+            agent.role = "implement"
+            agent.authorize_commit = False
+            product_path = "backend/src/app.js"
+
+            def first_turn(payload):
+                protected = agent.workspace / test_path
+                protected.parent.mkdir(parents=True, exist_ok=True)
+                protected.write_text("test('bad edit',()=>{});\n")
+                product = agent.workspace / product_path
+                product.parent.mkdir(parents=True, exist_ok=True)
+                product.write_text("implementation\n")
+                return SimpleNamespace(error=None)
+
+            agent._request = first_turn
+            with self.assertRaises(main.AgentScopeViolation):
+                agent.run("implement")
+            self.assertFalse((agent.output_dir / test_path).exists())
+            self.assertFalse((agent.output_dir / product_path).exists())
+
+            def correction(payload):
+                (agent.workspace / test_path).unlink()
+                return SimpleNamespace(error=None)
+
+            agent._request = correction
+            agent.run("restore protected file")
+            self.assertFalse((agent.output_dir / test_path).exists())
+            self.assertEqual((agent.output_dir / product_path).read_text(), "implementation\n")
+
     def test_prefetch_detects_tampering_before_import(self):
         with tempfile.TemporaryDirectory() as directory:
             agent, test_path = self.staged_agent(directory)
@@ -2201,6 +2475,140 @@ class TestAgentRepairTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_commit_scope_violation_retries_same_session_without_promotion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "workspace"
+            output = root / "output"
+            requirements = root / "requirements"
+            for path in (workspace, output, requirements):
+                path.mkdir()
+            test_file = "backend/test-e2e/requirements/current/scenario.spec.js"
+            product_file = "backend/src/app.js"
+            for base in (workspace, output):
+                test_path = base / test_file
+                product_path = base / product_file
+                test_path.parent.mkdir(parents=True)
+                product_path.parent.mkdir(parents=True)
+                test_path.write_text("original test\n")
+                product_path.write_text("baseline product\n")
+            (workspace / ".gitignore").write_text(".runtime/\n")
+            for command in (
+                ["git", "init", "-q"], ["git", "config", "user.name", "Test"],
+                ["git", "config", "user.email", "test@localhost"],
+                ["git", "add", "-A"], ["git", "commit", "-qm", "baseline"],
+            ):
+                subprocess.run(command, cwd=workspace, check=True)
+            original_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=workspace,
+                                           check=True, capture_output=True, text=True).stdout.strip()
+            (workspace / product_file).write_text("verified implementation\n")
+            (output / product_file).write_text("verified implementation\n")
+            agent = object.__new__(IsolatedAgent)
+            agent.workspace, agent.output_dir, agent.requirements_dir = workspace, output, requirements
+            agent.role, agent.test_files, agent.authorize_commit = "implement", set(), True
+            agent.commit_message, agent.pending_snapshot = None, None
+            agent.baseline = agent._snapshot()
+            prompts = []
+
+            def turn(payload):
+                prompts.append(payload["prompt"])
+                if len(prompts) == 1:
+                    (workspace / test_file).write_text("forbidden edit\n")
+                    message = "rejected commit"
+                else:
+                    (workspace / test_file).write_text("original test\n")
+                    message = "corrected commit"
+                subprocess.run(["git", "add", "-A"], cwd=workspace, check=True)
+                subprocess.run(["git", "commit", "-qm", message], cwd=workspace, check=True)
+                return SimpleNamespace(error=None)
+
+            agent._request = turn
+            with patch('sys.stderr', new_callable=io.StringIO) as log:
+                main._run_implementation_commit_with_repair(agent, "commit verified work", "CURRENT")
+            self.assertEqual(len(prompts), 2)
+            self.assertIn("请撤销", prompts[1])
+            self.assertIn(test_file, prompts[1])
+            self.assertIn("authoritative workspace remains unchanged", log.getvalue())
+            self.assertEqual(agent.commit_message, "corrected commit")
+            self.assertEqual(agent._snapshot(), agent.baseline)
+            self.assertEqual((output / test_file).read_text(), "original test\n")
+            self.assertEqual((output / product_file).read_text(), "verified implementation\n")
+            final_count = subprocess.run(
+                ["git", "rev-list", "--count", f"{original_head}..HEAD"], cwd=workspace,
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+            self.assertEqual(final_count, "1")
+
+    def test_commit_phase_product_edit_also_gets_repair_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            (workspace / ".gitignore").write_text(".runtime/\n")
+            product = workspace / "backend/src/app.js"
+            product.parent.mkdir(parents=True)
+            product.write_text("verified code\n")
+            for command in (
+                ["git", "init", "-q"], ["git", "config", "user.name", "Test"],
+                ["git", "config", "user.email", "test@localhost"],
+                ["git", "add", "-A"], ["git", "commit", "-qm", "baseline"],
+            ):
+                subprocess.run(command, cwd=workspace, check=True)
+            prompts = []
+
+            class Agent:
+                commit_message = None
+                pending_snapshot = None
+
+                def __init__(self):
+                    self.workspace = workspace
+
+                def run(self, prompt, *, sync):
+                    self_outer.assertFalse(sync)
+                    prompts.append(prompt)
+                    product.write_text("unverified edit\n" if len(prompts) == 1 else "verified code\n")
+                    return SimpleNamespace(error=None)
+
+            self_outer = self
+            with patch('sys.stderr', new_callable=io.StringIO):
+                main._run_implementation_commit_with_repair(Agent(), "commit", "CURRENT")
+            self.assertEqual(len(prompts), 2)
+            self.assertIn("backend/src/app.js", prompts[1])
+            self.assertEqual(product.read_text(), "verified code\n")
+
+    def test_implementation_scope_violation_returns_to_same_session_before_gate(self):
+        prompts = []
+
+        class Agent:
+            def run(self, prompt):
+                prompts.append(prompt)
+                if len(prompts) == 1:
+                    raise main.AgentScopeViolation(
+                        "implement", ["backend/test-e2e/requirements/req_1/scenario.spec.js"],
+                    )
+                return SimpleNamespace(error=None, test_review_request=None)
+
+        with patch('sys.stderr', new_callable=io.StringIO) as log:
+            result = main._run_implementation_with_scope_repair(Agent(), "implement leaf", "REQ-1")
+        self.assertIsNone(result.error)
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("请撤销", prompts[1])
+        self.assertIn("scenario.spec.js", prompts[1])
+        self.assertIn("changes were not synchronized", log.getvalue())
+
+    def test_implementation_scope_repair_is_bounded(self):
+        class Agent:
+            def __init__(self):
+                self.calls = 0
+
+            def run(self, prompt):
+                self.calls += 1
+                raise main.AgentScopeViolation("implement", ["backend/playwright.config.js"])
+
+        agent = Agent()
+        with patch('sys.stderr', new_callable=io.StringIO):
+            with self.assertRaisesRegex(RuntimeError, "repeatedly modified protected"):
+                main._run_implementation_with_scope_repair(agent, "implement leaf", "REQ-1")
+        self.assertEqual(agent.calls, 3)
+
     def exercise(self, gate_results: list[bool], *, request_on_attempt: int | None = None,
                  request_on_attempts: set[int] | None = None):
         events: list[tuple[str, bool]] = []

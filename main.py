@@ -22,15 +22,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
 from typing import Any
-from agent_isolation import DESIGN_DOCUMENT, IsolatedAgent, prepare_agent_workspace, freeze_initial_template
+from agent_isolation import (
+    DESIGN_DOCUMENT, IMPLEMENT_PROTECTED_INFRASTRUCTURE, AgentScopeViolation,
+    IsolatedAgent, prepare_agent_workspace, freeze_initial_template,
+)
 
 import yaml
 
-PROTECTED_TEST_INFRASTRUCTURE_FILES = (
-    "backend/playwright.config.js",
-    "backend/src/database/prepare_e2e.js",
-    "backend/src/database/test_harness.js",
-)
+PROTECTED_TEST_INFRASTRUCTURE_FILES = IMPLEMENT_PROTECTED_INFRASTRUCTURE
 DESIGN_PROMPT_CHARS_PER_TOP_LEVEL = 3_000
 DESIGN_MAX_CHARS_PER_TOP_LEVEL = 4_000
 SEED_DIRECTORY = "backend/test-e2e/seeds"
@@ -74,14 +73,25 @@ def _implementation_test_policy() -> str:
         "and committing immediately after requesting it."
     )
     return (
-        "Protected test infrastructure: NEVER edit, delete, rename, bypass or replace these files:\n"
-        f"{paths}\n- ALL scenario files under backend/test-e2e/**/*.spec.js and "
-        f"ALL JSON fixtures under {SEED_DIRECTORY}/ (including earlier leaves).\n"
-        f"The shared design document {DESIGN_DOCUMENT} and all docs/architecture-*.md "
-        "stage designs are also read-only.\n"
+        "READ-ONLY / FORBIDDEN FOR IMPLEMENTATION: never create, edit, delete, rename, "
+        "replace, bypass, or temporarily alter any of these paths:\n"
+        f"{paths}\n"
+        "- The entire backend/test-e2e/ tree: every old/current scenario under "
+        "backend/test-e2e/**/*.spec.js, every backend/test-e2e/**/*.json "
+        "(including seeds), fixtures, helpers, and all other test files.\n"
+        f"- {DESIGN_DOCUMENT} and every docs/architecture-*.md stage design.\n"
+        "- Every original or projected requirements.yaml / requirements.yml and everything "
+        "under requirements/ (raw requirements are not available in this workspace).\n"
+        "- .codex/ runner-provided skills/configuration and any .gitignore file.\n"
+        "You MAY edit product implementation, including backend/src/database/seed_db.js "
+        "as the generic JSON import adapter and package manifests when dependencies are needed. "
+        "If you touch a forbidden path, the runner will reject that turn before synchronizing "
+        "it and ask this same session to restore the protected files; do not commit during "
+        "that correction.\n"
         "Use backend/playwright.config.js's baseURL and server settings as the runtime contract. "
-        "Do not change test configuration or application ports just to accommodate a test's "
-        "invented absolute URL. Fix product behavior, or request review of a concrete test defect.\n"
+        "Never change Playwright configuration; do not change application ports just to "
+        "accommodate a test's invented absolute URL. Fix product behavior, or request review "
+        "of a concrete test defect.\n"
         "Every request_test_review reason must identify each disputed test with its requirement "
         "node ID and scenario ID, using 'node=<ID> scenario=<ID>' even for this leaf. "
         "Inspect the scenario-to-test mapping first if an ID is unclear.\n"
@@ -106,6 +116,14 @@ class ScenarioTestSpec:
     scenario_id: str
     scenario_name: str
     test_file: str
+
+
+@dataclass(frozen=True)
+class FinalReviewScope:
+    root_id: str
+    node_ids: tuple[str, ...]
+    scenario_ids: tuple[str, ...]
+
 
 def _seed_file_for_spec(output_dir: Path, spec: ScenarioTestSpec) -> str:
     source = (output_dir / spec.test_file).read_text(encoding="utf-8")
@@ -1796,7 +1814,7 @@ def _protected_test_infrastructure_paths(output_dir: Path) -> set[str]:
     if test_root.is_dir():
         paths.update(
             path.relative_to(output_dir).as_posix()
-            for path in list(test_root.rglob("*.spec.js")) + list(test_root.rglob("*.json"))
+            for path in test_root.rglob("*")
             if path.is_file()
         )
     return paths
@@ -2667,6 +2685,101 @@ def _commit_authorization_prompt(module: RequirementModule, test_report: str) ->
     ).strip()
 
 
+def _run_implementation_commit_with_repair(
+    thread: IsolatedAgent, prompt: str, node_id: str,
+    *, max_retries: int = 2,
+) -> Any:
+    """Reject post-gate file edits privately, then retry in the same session."""
+    workspace = thread.workspace
+    verified_hashes = _workspace_hashes(workspace)
+    verified_files = {
+        path: (workspace / path).read_bytes() if (workspace / path).is_file() else None
+        for path in verified_hashes
+    }
+    original_head_result = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=workspace,
+        capture_output=True, text=True,
+    )
+    original_head = (
+        original_head_result.stdout.strip() if original_head_result.returncode == 0 else None
+    )
+    for retry in range(max_retries + 1):
+        scope_error: AgentScopeViolation | None = None
+        result = None
+        try:
+            result = thread.run(prompt, sync=False)
+        except AgentScopeViolation as error:
+            scope_error = error
+        if result is not None and getattr(result, "error", None) is not None:
+            raise RuntimeError(f"Implementation commit failed on {node_id}: {result.error}")
+        current_hashes = _workspace_hashes(workspace)
+        changed = {
+            path for path in verified_hashes.keys() | current_hashes.keys()
+            if verified_hashes.get(path) != current_hashes.get(path)
+        }
+        if scope_error is not None:
+            changed.update(scope_error.paths)
+        if not changed:
+            if scope_error is not None:
+                raise RuntimeError(f"Implementation commit scope error had no changed files: {scope_error}")
+            return result
+
+        print(
+            f"[codex][implementation-commit-scope] node={node_id} "
+            f"retry={retry}/{max_retries} changed_files={sorted(changed)}; "
+            "authoritative workspace remains unchanged",
+            file=sys.stderr, flush=True,
+        )
+        if retry >= max_retries:
+            raise RuntimeError(
+                f"Implementation agent repeatedly changed files during commit for {node_id}: "
+                f"{sorted(changed)}"
+            )
+        if original_head is None:
+            raise RuntimeError("Cannot repair implementation commit without a private Git HEAD")
+
+        # A failed private commit must not become part of the next attempt's
+        # history. Mixed reset leaves the worktree intact for the agent to fix.
+        reset = subprocess.run(
+            ["git", "reset", "--mixed", original_head], cwd=workspace,
+            capture_output=True, text=True,
+        )
+        if reset.returncode != 0:
+            raise RuntimeError(f"Cannot rewind rejected private commit: {reset.stderr.strip()}")
+        thread.commit_message = None
+        thread.pending_snapshot = None
+
+        runtime_dir = workspace / ".runtime"
+        if runtime_dir.is_symlink():
+            raise RuntimeError("Private runtime directory is a symlink during commit repair")
+        runtime_dir.mkdir(exist_ok=True)
+        exclude = workspace / ".git" / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        existing_excludes = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
+        if "/.runtime/" not in existing_excludes:
+            exclude.write_text(existing_excludes + "\n/.runtime/\n", encoding="utf-8")
+        backup_dir = Path(tempfile.mkdtemp(prefix="verified-commit-", dir=runtime_dir))
+        instructions: list[str] = []
+        for path in sorted(changed):
+            original = verified_files.get(path)
+            if original is None:
+                instructions.append(f"- {path}: did not exist after the passing gate; delete it")
+                continue
+            backup = backup_dir / path
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            backup.write_bytes(original)
+            instructions.append(f"- {path}: restore byte-for-byte from {backup.relative_to(workspace)}")
+        prompt = (
+            "你修改了允许范围以外的文件：提交授权阶段任何工作区文件都不能改，"
+            "当前提交未被接受。请撤销修改，并在同一个 session 重新提交原先已验证的内容。\n"
+            + "\n".join(instructions)
+            + "\nRunner 已把被拒绝的私有 Git 提交退回到提交前 HEAD，保留工作树供你修复。"
+              "只允许为恢复上述文件而操作，不要修改其他文件，不要重新实现或改测试。"
+              "恢复后创建且仅创建一个提交；此纠错不占用实现机会。"
+        )
+    raise AssertionError("Unreachable implementation commit-repair loop")
+
+
 def _fallback_commit_message(module: RequirementModule, phase: str = "implementation") -> str:
     summary = " ".join(module.name.split()) or "complete requirement leaf"
     return f"{module.node_id} ({phase}): {summary}"[:160]
@@ -2807,13 +2920,26 @@ def _final_review_instructions(skills_dir: Path) -> str:
         entire application, all generated tests and fixtures, Git history, earlier designs,
         and the complete original YAML for THIS stage at ./requirements.yaml. The YAML is
         authoritative; read it selectively with tools instead of dumping it all at once.
-        Audit every current-stage requirement and scenario against observable implementation.
+        Audit the stage one top-level requirement at a time, in consecutive turns of this SAME
+        session. The runner names only the current top-level ID; discover its complete subtree
+        yourself from requirements.yaml. Do not infer audit scope from the latest Git commit or
+        focus only on the last leaf. Every audit turn is strictly read-only; no repairs or commits
+        may begin until ALL top-level requirements have been audited and logged.
 
-        Your first turn is strictly read-only. Report concrete gaps with node/scenario IDs,
-        or say explicitly that you found none. End the audit response with exactly one verdict
-        line: FINAL_REVIEW_AUDIT: NO_ISSUES or FINAL_REVIEW_AUDIT: ISSUES_FOUND.
-        If you found no issues, the runner ends final review immediately: no repair turn,
-        test run, or commit. Otherwise it logs your report before allowing any change.
+        For each top-level requirement, inspect its own requirements and all nested non-leaf
+        constraints, every leaf, and every scenario. Compare observable UI/API behavior,
+        permissions, persistence, negative paths, and cross-node contracts with implementation
+        and acceptance tests. A passing test or a code symbol alone is not proof that the YAML
+        is satisfied. Use bounded YAML queries and inspect relevant code/tests selectively.
+        If a scenario has no explicit ID, refer to it as <node-id>-SCN-<1-based index>.
+        End each audit turn with one plain-text line per node and scenario, in this format:
+        NODE_CHECK: <ID> | PASS/ISSUE/UNVERIFIED | <brief concrete evidence>
+        SCENARIO_CHECK: <ID> | PASS/ISSUE/UNVERIFIED | <brief concrete evidence>
+        Then put exactly one final verdict line: FINAL_REVIEW_AUDIT: NO_ISSUES or
+        FINAL_REVIEW_AUDIT: ISSUES_FOUND. The runner checks complete coverage against the
+        original YAML. If any item cannot be verified, mark it UNVERIFIED and use ISSUES_FOUND;
+        never claim NO_ISSUES after a partial audit. Only when EVERY top-level audit says
+        NO_ISSUES does the runner skip repair, tests, and commit.
         In later turns, you may repair implementation and ADD acceptance test
         cases inside the existing one-file-per-scenario .spec.js files. Avoid changing any
         existing test except when it is truly necessary to correct a concrete conflict with
@@ -2893,6 +3019,75 @@ def _final_review_test_specs(
     return list(current.values())
 
 
+def _final_review_scopes(requirements_dir: Path) -> list[FinalReviewScope]:
+    payload = yaml.safe_load((requirements_dir / "requirements.yaml").read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or not isinstance(payload.get("children"), list):
+        raise RuntimeError("Final-review requires a ROOT YAML tree with top-level children")
+    scopes: list[FinalReviewScope] = []
+    for top in payload["children"]:
+        if not isinstance(top, dict):
+            raise RuntimeError("Final-review top-level requirement must be a mapping")
+        node_ids: list[str] = []
+        scenario_ids: list[str] = []
+
+        def visit(node: dict[str, Any]) -> None:
+            node_id = str(node.get("id") or node.get("req_id") or "").strip()
+            if not node_id:
+                raise RuntimeError("Final-review requirement node has no ID")
+            node_ids.append(node_id)
+            if isinstance(node.get("scenarios"), list) and node["scenarios"]:
+                synthetic = RequirementModule(0, 0, node_id, node_id, node)
+                scenario_ids.extend(spec.scenario_id for spec in _scenario_test_specs(synthetic))
+            for child in node.get("children") or []:
+                if not isinstance(child, dict):
+                    raise RuntimeError(f"Final-review child of {node_id} must be a mapping")
+                visit(child)
+
+        visit(top)
+        if len(node_ids) != len(set(node_ids)) or len(scenario_ids) != len(set(scenario_ids)):
+            raise RuntimeError(f"Duplicate node or scenario IDs under {node_ids[0]}")
+        scopes.append(FinalReviewScope(node_ids[0], tuple(node_ids), tuple(scenario_ids)))
+    if not scopes:
+        raise RuntimeError("Final-review found no top-level requirements")
+    return scopes
+
+
+def _validate_final_review_audit(response: str, scope: FinalReviewScope) -> str:
+    lines = [line.strip() for line in response.splitlines() if line.strip()]
+    if not lines or lines[-1] not in {
+        "FINAL_REVIEW_AUDIT: NO_ISSUES", "FINAL_REVIEW_AUDIT: ISSUES_FOUND",
+    }:
+        raise RuntimeError(f"Final-review audit for {scope.root_id} has no valid final verdict")
+    verdict = lines[-1].split(": ", 1)[1]
+    observed: dict[str, dict[str, str]] = {"NODE_CHECK": {}, "SCENARIO_CHECK": {}}
+    uncertain = False
+    for line in lines[:-1]:
+        label, separator, detail = line.partition(": ")
+        if not separator or label not in observed:
+            continue
+        fields = [field.strip() for field in detail.split(" | ", 2)]
+        if len(fields) != 3 or not all(fields) or fields[1] not in {"PASS", "ISSUE", "UNVERIFIED"}:
+            raise RuntimeError(f"Malformed {label} in final-review audit for {scope.root_id}: {line}")
+        identifier, status, evidence = fields
+        if identifier in observed[label]:
+            raise RuntimeError(f"Duplicate {label} for {identifier} in {scope.root_id}")
+        observed[label][identifier] = evidence
+        uncertain = uncertain or status != "PASS"
+    for label, expected in (("NODE_CHECK", scope.node_ids),
+                            ("SCENARIO_CHECK", scope.scenario_ids)):
+        actual = set(observed[label])
+        if actual != set(expected):
+            raise RuntimeError(
+                f"Final-review audit for {scope.root_id} is incomplete: {label} "
+                f"missing={sorted(set(expected) - actual)} unexpected={sorted(actual - set(expected))}"
+            )
+    if uncertain and verdict == "NO_ISSUES":
+        raise RuntimeError(f"Final-review audit for {scope.root_id} claims NO_ISSUES despite ISSUE/UNVERIFIED items")
+    if not uncertain and verdict == "ISSUES_FOUND":
+        raise RuntimeError(f"Final-review audit for {scope.root_id} claims ISSUES_FOUND without an ISSUE/UNVERIFIED item")
+    return verdict
+
+
 def _run_final_review_phase(
     requirements_dir: Path,
     output_dir: Path,
@@ -2907,6 +3102,7 @@ def _run_final_review_phase(
     reviewer: IsolatedAgent | None = None
     try:
         specs = _final_review_test_specs(output_dir, modules)
+        scopes = _final_review_scopes(requirements_dir)
         workspace = prepare_agent_workspace(output_dir, requirements_dir, "final-review", set())
         source_yaml = requirements_dir / "requirements.yaml"
         if not source_yaml.is_file():
@@ -2921,30 +3117,77 @@ def _run_final_review_phase(
             workspace, output_dir, requirements_dir, "final-review", set(), model,
             _final_review_instructions(workspace / ".codex" / "skills"),
         )
-        audit = reviewer.run(
-            "Read-only audit now. Compare this stage's original requirements.yaml, including "
-            "each scenario, with the current code and tests. Do not edit any file and do not "
-            "commit. Return a concise list of concrete gaps with node and scenario IDs, or "
-            "state explicitly that no gaps were found. End with exactly one verdict line: "
-            "FINAL_REVIEW_AUDIT: NO_ISSUES or FINAL_REVIEW_AUDIT: ISSUES_FOUND. "
-            "The NO_ISSUES verdict ends final review without testing or committing.",
-            sync=False,
-        )
-        if getattr(audit, "error", None) is not None:
-            raise RuntimeError(f"Final-review audit failed: {audit.error}")
-        if hashlib.sha256((workspace / "requirements.yaml").read_bytes()).digest() != yaml_hash:
-            raise RuntimeError("Final-review agent modified the original requirements.yaml")
-        if reviewer.pending_snapshot != reviewer.baseline:
-            raise RuntimeError("Final-review agent changed files during its read-only audit")
-        issues = str(getattr(audit, "final_response", "") or "").strip()
-        if not issues:
-            raise RuntimeError("Final-review audit did not report findings or an explicit no-gap verdict")
-        if issues.splitlines()[-1].strip() == "FINAL_REVIEW_AUDIT: NO_ISSUES":
-            print(f"[codex][final-review][no-issues] audit={issues}\n"
-                  "[codex][final-review] SKIPPED repair, tests, and commit", flush=True)
+        audit_reports: list[str] = []
+        has_issues = False
+        incomplete_scopes: list[str] = []
+        for number, scope in enumerate(scopes, start=1):
+            print(f"[codex][final-review][audit-start] scope={scope.root_id} "
+                  f"part={number}/{len(scopes)} nodes={len(scope.node_ids)} "
+                  f"scenarios={len(scope.scenario_ids)}", flush=True)
+            prompt = (
+                f"Read-only audit {number}/{len(scopes)}: strictly check whether the current "
+                f"implementation completely satisfies {scope.root_id}, including its own "
+                f"requirements, every nested non-leaf requirement, every leaf and scenario. "
+                f"This subtree has {len(scope.node_ids)} requirement nodes and "
+                f"{len(scope.scenario_ids)} scenarios; verify your enumeration matches. "
+                "Selectively read that subtree from ./requirements.yaml and relevant code, "
+                "tests and seeds yourself; do not edit or commit. Check negative cases, "
+                "authorization, persistence, UI/API reachability and dependencies, not just "
+                "happy paths. Give a brief evidence-based NODE_CHECK for every node and "
+                "SCENARIO_CHECK for every scenario, then the required final verdict. "
+                "If anything remains unverified, mark it UNVERIFIED rather than guessing."
+            )
+            for audit_attempt in (1, 2):
+                audit = reviewer.run(prompt, sync=False)
+                if getattr(audit, "error", None) is not None:
+                    raise RuntimeError(f"Final-review audit failed for {scope.root_id}: {audit.error}")
+                if hashlib.sha256((workspace / "requirements.yaml").read_bytes()).digest() != yaml_hash:
+                    raise RuntimeError("Final-review agent modified the original requirements.yaml")
+                if reviewer.pending_snapshot != reviewer.baseline:
+                    raise RuntimeError(f"Final-review agent changed files during read-only audit of {scope.root_id}")
+                report = str(getattr(audit, "final_response", "") or "").strip()
+                try:
+                    verdict = _validate_final_review_audit(report, scope)
+                except RuntimeError as error:
+                    print(f"[codex][final-review][audit-invalid] scope={scope.root_id} "
+                          f"attempt={audit_attempt}/2 error={error}\n{report}",
+                          file=sys.stderr, flush=True)
+                    reviewer.retry_unpromoted_final_review_turn()
+                    if audit_attempt == 2:
+                        incomplete_scopes.append(scope.root_id)
+                        audit_reports.append(f"{scope.root_id}: AUDIT INCOMPLETE after two attempts: {error}")
+                        print(f"[codex][final-review][audit-incomplete] scope={scope.root_id} "
+                              "moving_to_next_scope=true", flush=True)
+                        break
+                    prompt = (
+                        f"Your read-only audit of {scope.root_id} failed runner validation: {error}. "
+                        "This is the second and final audit turn for this top-level requirement. "
+                        "Stay in the same scope and session; do not edit or commit. Correct the "
+                        "missing, duplicate, unexpected, or malformed NODE_CHECK/SCENARIO_CHECK "
+                        "lines, verify their evidence against YAML and code, and end with a "
+                        "consistent FINAL_REVIEW_AUDIT verdict. Return a complete replacement "
+                        "report for this scope, not merely the missing lines."
+                    )
+                    continue
+                print(f"[codex][final-review][audit-complete] scope={scope.root_id} "
+                      f"attempt={audit_attempt}/2 verdict={verdict}\n{report}", flush=True)
+                audit_reports.append(f"{scope.root_id}:\n{report}")
+                has_issues = has_issues or verdict == "ISSUES_FOUND"
+                reviewer.retry_unpromoted_final_review_turn()
+                break
+        if incomplete_scopes:
+            print(f"[codex][final-review][audit-incomplete] unresolved={incomplete_scopes}",
+                  file=sys.stderr, flush=True)
+        if not has_issues:
+            if incomplete_scopes:
+                print("[codex][final-review] No validated issues, but some top-level audits "
+                      "remain incomplete; SKIPPED repair, tests, and commit", flush=True)
+            else:
+                print("[codex][final-review] All top-level requirements audited: NO_ISSUES\n"
+                      "[codex][final-review] SKIPPED repair, tests, and commit", flush=True)
             return
-        print(f"[codex][final-review][issues-before-fix]\n{issues}", flush=True)
-        reviewer.retry_unpromoted_final_review_turn()
+        print(f"[codex][final-review][issues-before-fix]\n" +
+              "\n\n".join(audit_reports), flush=True)
 
         gate_report = ""
         for attempt in range(1, 4):
@@ -3260,6 +3503,37 @@ class LeafTestPipeline:
                 self.pending.agent.close()
 
 
+def _run_implementation_with_scope_repair(
+    thread: IsolatedAgent, prompt: str, node_id: str,
+    *, max_scope_retries: int = 2,
+) -> Any:
+    """Return an implementation turn only after its protected files are untouched."""
+    for retry in range(max_scope_retries + 1):
+        try:
+            return thread.run(prompt)
+        except AgentScopeViolation as error:
+            print(
+                f"[codex][implementation-scope] node={node_id} retry={retry}/{max_scope_retries} "
+                f"forbidden_files={list(error.paths)}; changes were not synchronized",
+                file=sys.stderr, flush=True,
+            )
+            if retry >= max_scope_retries:
+                raise RuntimeError(
+                    f"Implementation agent repeatedly modified protected files for {node_id}: "
+                    f"{list(error.paths)}"
+                ) from error
+            prompt = (
+                "你修改了允许范围以外的文件：\n"
+                + "\n".join(f"- {path}" for path in error.paths)
+                + "\n请撤销这些文件的新增、删除或修改，保留允许范围内的实现改动，然后在同一 "
+                  "session 重新交付本轮实现供 runner 检查。Do not create a Git commit, "
+                  "do not edit any protected file, and do not request test review in place "
+                  "of restoring these files. This scope correction does not consume an "
+                  "implementation opportunity."
+            )
+    raise AssertionError("Unreachable implementation scope-repair loop")
+
+
 def implement_modules(
     requirements_dir: Path,
     output_dir: Path,
@@ -3479,7 +3753,9 @@ def implement_modules(
                     node_id=module.node_id,
                     phase="implement",
                 )
-                result = implementation_thread.run(prompt)
+                result = _run_implementation_with_scope_repair(
+                    implementation_thread, prompt, module.node_id,
+                )
                 if getattr(result, "error", None) is not None:
                     raise RuntimeError(f"Implementation agent failed on {module.node_id}: {result.error}")
                 if _head(output_dir, skills_dir) != implementation_start_head:
@@ -3653,8 +3929,10 @@ def implement_modules(
             passed_product_files = _working_product_changes(output_dir, implementation_start_head)
             commit_snapshot = _workspace_hashes(output_dir)
             implementation_thread.authorize_commit = True
-            commit_result = implementation_thread.run(
-                _commit_authorization_prompt(module, test_report)
+            commit_result = _run_implementation_commit_with_repair(
+                implementation_thread,
+                _commit_authorization_prompt(module, test_report),
+                module.node_id,
             )
             if getattr(commit_result, "error", None) is not None:
                 raise RuntimeError(f"Implementation commit failed on {module.node_id}: {commit_result.error}")
