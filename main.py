@@ -33,6 +33,7 @@ PROTECTED_TEST_INFRASTRUCTURE_FILES = IMPLEMENT_PROTECTED_INFRASTRUCTURE
 DESIGN_PROMPT_CHARS_PER_TOP_LEVEL = 3_000
 DESIGN_MAX_CHARS_PER_TOP_LEVEL = 4_000
 SEED_DIRECTORY = "backend/test-e2e/seeds"
+REGRESSION_POLICY_PATH = ".arc/regression-policy.json"
 SEED_DECLARATION = re.compile(r"(?m)^[ \t]*//[ \t]*ARC_BENCH_SEED:[ \t]*(\S+)[ \t]*$")
 SEED_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.json\Z")
 # Fingerprints of the platform's untouched agent-codex-based-origin/template
@@ -729,12 +730,31 @@ def _test_locator_policy() -> str:
     """).strip()
 
 
+def _existing_leaf_test_policy() -> str:
+    return textwrap.dedent("""
+        Before writing tests, inspect existing acceptance tests for THIS requirement node.
+        Treat them as reusable test code, not as an acceptance oracle. Compare their GIVEN,
+        WHEN, assertions, accessible controls, and seed declarations with the latest supplied
+        requirement and scenarios. Reuse compatible cases and update obsolete expectations;
+        create only missing coverage. Where Modified Feature Description explicitly changes
+        Original Feature Description, test the changed contract while retaining original
+        behavior that is not superseded. Do not blindly recreate tests or carry forward old
+        assertions that conflict with the latest requirement. An existing test is not evidence
+        that the latest requirement is already implemented or satisfied.
+        Keep the prescribed scenario/file mapping and editing scope. If an older test uses a
+        different filename, use it as reference and adapt its relevant cases into the prescribed
+        file; do not edit unrelated or unmapped tests. Existing JSON seeds remain immutable:
+        reuse an exact match, or create a new seed and update this node's declaration.
+        In the final response, briefly identify reused, updated, and newly created coverage.
+    """).strip()
+
+
 def _test_developer_instructions(skills_dir: Path, *, implementation_snapshot: bool = False) -> str:
     snapshot_description = (
         "The directory .runtime/template is a read-only application snapshot through the leaf "
         "two positions before this one. Its implementation code and prior tests are also copied "
         "into this test workspace for inspection. The immediately preceding leaf is excluded. "
-        "Do not change product code or prior tests."
+        "Do not change product code or tests belonging to other nodes."
         if implementation_snapshot else
         "The directory .runtime/template is a read-only baseline application snapshot, "
         "captured before the first leaf's tests. You may inspect its original code, fixtures, "
@@ -767,6 +787,7 @@ def _test_developer_instructions(skills_dir: Path, *, implementation_snapshot: b
         need not use every supplied module or component. Required Playwright and runner contracts
         still apply.
         {_test_locator_policy()}
+        {_existing_leaf_test_policy()}
         {snapshot_description}
         The seed library is projected from already committed tests and can be newer than the
         product-code snapshot; use it only to reuse an exact initial state, never to infer
@@ -774,8 +795,9 @@ def _test_developer_instructions(skills_dir: Path, *, implementation_snapshot: b
         Keep workspace inspection bounded. By default, after the required Git checks, read only
         {DESIGN_DOCUMENT}, backend/playwright.config.js, backend/src/database/seed_db.js, and
         backend/src/database/prepare_e2e.js; list {SEED_DIRECTORY}/ and read candidate JSON
-        files to find an exact reusable initial state. Read a prior acceptance test only if its
-        setup is needed for this leaf. Do not browse application routes, pages, UI components, migrations,
+        files to find an exact reusable initial state. First inspect this node's existing tests;
+        read tests belonging to other nodes only if their setup is needed for this leaf.
+        Do not browse application routes, pages, UI components, migrations,
         manifests, or broad file trees to infer test expectations. Open one additional relevant
         file only when a specific unresolved runtime/setup question requires it; explain that
         question briefly before the read. Do not inspect traceability/checkpoint script source or
@@ -1082,6 +1104,7 @@ def _test_prompt(
     test_specs: list[ScenarioTestSpec],
     *,
     implementation_snapshot: bool = False,
+    existing_test_files: list[str] | None = None,
 ) -> str:
     context_yaml, current_yaml = _requirements_yaml(module, completed_modules)
     discovery_command = _playwright_list_command_text(test_specs)
@@ -1147,7 +1170,15 @@ def _test_prompt(
         {yaml.safe_dump(mappings, allow_unicode=True, sort_keys=False).strip()}
         ```
 
-        Create every listed test file and no other `*.spec.js` file in this leaf's test directory.
+        Existing tests for this node in the frozen workspace (inspect before writing):
+        ```json
+        {json.dumps(existing_test_files or [], ensure_ascii=False)}
+        ```
+        {_existing_leaf_test_policy()}
+
+        Ensure every listed test file exists and covers its latest assigned scenario; update
+        an existing mapped file in place rather than recreating it unnecessarily. Create missing
+        files only. Leave no other new `*.spec.js` file in this leaf's test directory.
         Each test file MUST contain exactly one line `// ARC_BENCH_SEED: <name>.json` and its
         declared JSON file MUST live under {SEED_DIRECTORY}/. The JSON must explicitly describe
         the complete initial state needed by that test; use {{}} only for a genuinely empty state.
@@ -1481,6 +1512,15 @@ def _prepare_checkpoint_repo(output_dir: Path, skills_dir: Path) -> None:
             errors="replace",
         )
         existing_repo_has_head = completed.returncode == 0 and bool(completed.stdout.strip())
+    policy_path = output_dir / REGRESSION_POLICY_PATH
+    if policy_path.is_file():
+        # A new baseline HEAD is not recovered inherited history. Retain the
+        # original decision across resumed invocations.
+        existing_repo_has_inherited_history = (
+            existing_repo_has_head and not _requires_full_regression(output_dir)
+        )
+    else:
+        existing_repo_has_inherited_history = existing_repo_has_head
     _run_checkpoint(
         output_dir,
         skills_dir,
@@ -1490,8 +1530,16 @@ def _prepare_checkpoint_repo(output_dir: Path, skills_dir: Path) -> None:
     head = _head(output_dir, skills_dir)
     if head is None:
         raise RuntimeError("Checkpoint setup did not create or preserve a Git HEAD")
+    policy_path.parent.mkdir(parents=True, exist_ok=True)
+    policy_path.write_text(json.dumps({
+        "version": 1,
+        "initial_git_history_available": existing_repo_has_inherited_history,
+    }, indent=2) + "\n", encoding="utf-8")
     print(f"[codex][checkpoint] git_history={'preserved' if existing_repo_has_head else 'initialized'} "
           f"head={head[:12]}", flush=True)
+    print("[codex][regression-policy] mode=" + (
+        "impact-selected" if existing_repo_has_inherited_history else "full-every-leaf"
+    ), flush=True)
 
 
 def _git_handoff(output_dir: Path, *, revision: str | None = None) -> str:
@@ -2856,6 +2904,18 @@ def _select_local_regression(
     return [item for item in completed_modules if item.node_id in related]
 
 
+def _requires_full_regression(output_dir: Path) -> bool:
+    policy_path = output_dir / REGRESSION_POLICY_PATH
+    if not policy_path.exists():
+        return False
+    try:
+        policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    return not (isinstance(policy, dict) and policy.get("version") == 1
+                and policy.get("initial_git_history_available") is True)
+
+
 def _run_requirement_gates(
     output_dir: Path,
     module: RequirementModule,
@@ -2871,7 +2931,8 @@ def _run_requirement_gates(
     if reviewed_modules:
         selected_ids = {item.node_id for item in [*local, *reviewed_modules]}
         local = [item for item in completed_modules if item.node_id in selected_ids]
-    global_due = module.index % 10 == 0 or module.index == module.total
+    full_every_leaf = _requires_full_regression(output_dir)
+    global_due = full_every_leaf or module.index % 10 == 0 or module.index == module.total
     seen_test_files: set[str] = set()
 
     def remaining_specs(candidates: list[ScenarioTestSpec]) -> list[ScenarioTestSpec]:
@@ -2898,6 +2959,7 @@ def _run_requirement_gates(
     ]
     reports = [f"Gate plan: current={module.node_id}, changed_files={sorted(changed_files)}, "
         f"local={[item.node_id for item in local]}, global_due={global_due}, "
+        f"full_every_leaf={full_every_leaf}, "
         f"global_covered_by_earlier_gates={global_covered}"]
     all_passed = True
     all_case_errors: list[tuple[str, FailedPlaywrightCaseError]] = []
@@ -3430,7 +3492,13 @@ class LeafTestPipeline:
             skills = workspace / ".codex" / "skills"
             prompt = _test_prompt(module, self.requirements_dir, list(completed_modules), skills,
                                   _git_handoff(self.output_dir, revision=snapshot_revision), specs,
-                                  implementation_snapshot=implementation_snapshot)
+                                  implementation_snapshot=implementation_snapshot,
+                                  existing_test_files=sorted({
+                                      path.relative_to(workspace).as_posix()
+                                      for spec in specs
+                                      for path in (workspace / spec.test_file).parent.glob("*.spec.js")
+                                      if path.is_file()
+                                  }))
             if concurrent_implementation:
                 prompt += ("\n\nThis is pipelined test preparation. The preceding leaf may still be "
                            "under implementation; prerequisite YAML describes the required contract, "
