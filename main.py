@@ -710,6 +710,25 @@ def _validate_design_review_response(response: str | None, *, changed: bool) -> 
     return verdict
 
 
+def _test_locator_policy() -> str:
+    return textwrap.dedent("""
+        Playwright string names default to case-insensitive substring matching. Check
+        whether one name is contained in another; that can cause a strict mode
+        violation when an operation expects one element. For a specific literal
+        coordinate, entity name, control label, or title supplied by the requirement,
+        use exact: true with getByRole/getByLabel/getByText when targeting that identity.
+        For example, getByRole('gridcell', { name: 'C2', exact: true }) targets C2;
+        omitting exact can also match C20. Likewise, Email can match Confirm email;
+        use getByLabel('...', { exact: true }) for one known control label.
+        Anchor regular expressions when expressing one exact identity. If identical
+        names legitimately occur in different regions, scope the locator to the
+        appropriate dialog, row, or other requirement-defined context. Do not mask an
+        ambiguous selector with first()/nth(), weaken assertions, or change product
+        accessibility to hide other valid elements. Partial matching is appropriate
+        only when the scenario itself calls for a partial match or collection.
+    """).strip()
+
+
 def _test_developer_instructions(skills_dir: Path, *, implementation_snapshot: bool = False) -> str:
     snapshot_description = (
         "The directory .runtime/template is a read-only application snapshot through the leaf "
@@ -747,6 +766,7 @@ def _test_developer_instructions(skills_dir: Path, *, implementation_snapshot: b
         The template scaffold and public component libraries are optional building blocks; tests
         need not use every supplied module or component. Required Playwright and runner contracts
         still apply.
+        {_test_locator_policy()}
         {snapshot_description}
         The seed library is projected from already committed tests and can be newer than the
         product-code snapshot; use it only to reuse an exact initial state, never to infer
@@ -850,6 +870,7 @@ def _test_review_developer_instructions(skills_dir: Path) -> str:
         leaf's acceptance tests faithfully encode the supplied scenarios, seed fixtures, and
         observable product behavior. The shared design is background context, not a source of
         test expectations. A failing test is not automatically a bad test.
+        {_test_locator_policy()}
 
         {_shared_developer_instructions(skills_dir)}
 
@@ -1147,11 +1168,7 @@ def _test_prompt(
         `test(...)` cases covering only its matching scenario's GIVEN/WHEN/THEN behavior. Split a
         scenario into multiple test cases whenever useful. Use accessible roles and names from the
         requirement instead of implementation-specific selectors.
-        Playwright getByLabel() defaults to exact: false and then matches case-insensitive
-        substrings. Before using a label locator, check whether one possible control label is
-        contained in another, ignoring case (for example, Email and Confirm email). A partial
-        match can select both controls and fail in strict mode. For a known, specific control
-        label, use getByLabel('...', {{ exact: true }}) to target that control unambiguously.
+        {_test_locator_policy()}
 
         Inspect backend/src/database/seed_db.js and backend/src/database/prepare_e2e.js in this
         workspace to understand the generic import contract, not to infer starting data. Keep the other starter reads to
