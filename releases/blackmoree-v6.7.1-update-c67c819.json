@@ -1,0 +1,12 @@
+{
+  "archive": "blackmoree-v6.7.1-update-c67c819.zip",
+  "agent_source_commit": "c67c819d7ff26d99a49812bc39d39b921ea3817c",
+  "original_v6_7_1_commit": "97e723f4b03c5ca4dcc37845e5db284497657da4",
+  "sha256": "23d4bec29cb40e540351b97f6801a1bdb42836180c18dd8070c8ccd06e9e7bc5",
+  "archive_regular_files": 107,
+  "offline_linux_checks": {
+    "skipped": 0,
+    "passed": 173
+  },
+  "note": "Exact evaluation archive built from agent_source_commit. Source code is unchanged by this release-artifact commit."
+}
