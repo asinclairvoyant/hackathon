@@ -278,6 +278,46 @@ class AgentEvolutionPlanTests(unittest.TestCase):
             self.assertNotIn(skipped_path, calls)
             self.assertEqual(set(calls), {main._scenario_test_specs(module)[0].test_file for module in modules[1:3]})
 
+    def test_node_designs_follow_probe_scope_and_resume_missing_documents(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            latest, _, modules, _, plan = self.fixture(root)
+            output = root / "project"
+            plan_path = output / main.EVOLUTION_PLAN_PATH
+            plan_path.parent.mkdir(parents=True)
+            plan_path.write_text(json.dumps(plan))
+            global_design = output / main.DESIGN_DOCUMENT
+            global_design.write_text("Existing overall architecture")
+            calls = []
+
+            batches = []
+
+            def design(requirements, target, model, targets, *, pending_node_ids):
+                batches.append([item["node_id"] for item in targets])
+                for item in targets:
+                    if item["node_id"] not in pending_node_ids:
+                        continue
+                    calls.append(item)
+                    destination = target / item["document_path"]
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    destination.write_text("A concise node implementation plan. " * 5)
+
+            with patch.object(main, "_run_design_phase", side_effect=design):
+                main._ensure_node_designs(latest, output, modules, None)
+                self.assertEqual([item["node_id"] for item in calls], ["B", "C", "D"])
+                self.assertEqual([item["status"] for item in calls], ["modified", "uncertain", "new"])
+                self.assertEqual(calls[0]["baseline_node_id"], "B")
+                self.assertEqual(batches, [["B", "C", "D"]])
+                self.assertFalse((output / main._node_design_document(modules[0])).exists())
+                self.assertEqual(global_design.read_text(), "Existing overall architecture")
+                calls.clear()
+                main._ensure_node_designs(latest, output, modules, None, resume_completed=1)
+                self.assertEqual(calls, [])
+                (output / main._node_design_document(modules[2])).unlink()
+                main._ensure_node_designs(latest, output, modules, None, resume_completed=1)
+                self.assertEqual([item["node_id"] for item in calls], ["C"])
+                self.assertEqual(batches, [["B", "C", "D"], ["B", "C", "D"]])
+
     def test_probe_workspace_has_no_source_tests_seeds_or_node_dependencies(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

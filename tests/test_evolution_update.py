@@ -127,7 +127,8 @@ class EvolutionUpdateTests(unittest.TestCase):
             (output / "app.js").write_text("inherited application")
             commit_baseline(output)
             old_bytes = old_path.read_bytes()
-            stage = "docs/architecture-6.md"
+            stage = "docs/node-designs/req_6_1_1.md"
+            target_node = {"node_id": "REQ-6-1-1", "status": "new", "baseline_node_id": None, "document_path": stage}
             events = []
             case = self
 
@@ -141,31 +142,40 @@ class EvolutionUpdateTests(unittest.TestCase):
                                      (req / "requirements.yaml").read_bytes())
                     case.assertEqual((workspace / old_path.relative_to(output)).read_bytes(), old_bytes)
                     case.assertEqual(allowed, {stage})
-                    case.assertIn("Build the new design", instructions)
+                    case.assertIn("smallest, simplest change", instructions)
+                    if role == "design":
+                        case.assertIn("Write a separate design for this target node", instructions)
+                    else:
+                        case.assertIn("unified review", instructions)
+                    case.assertIn('"node_id": "REQ-6-1-1"', instructions)
                     events.append(role)
 
                 def run(self, prompt, sync=False):
                     case.assertIn("baseline-requirements.yaml", prompt)
                     case.assertIn("not the complete application", prompt)
+                    case.assertIn('"status": "new"', prompt)
                     if self.role == "design":
+                        (self.workspace / stage).parent.mkdir(parents=True, exist_ok=True)
                         (self.workspace / stage).write_text(
                             "# Updated design\nKeep the inherited formula engine and workbook persistence. "
                             "Extend worksheet view state to handle frozen headings; preserve existing editing contracts.\n")
                     return SimpleNamespace(error=None, final_response="DESIGN_REVIEW: PASS")
 
                 def sync_changes(self):
+                    (self.output / stage).parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(self.workspace / stage, self.output / stage)
 
                 def close(self):
                     shutil.rmtree(self.workspace)
 
             with patch.object(main, "IsolatedAgent", Design):
-                main._run_design_phase(req, output, None, stage)
+                main._run_design_phase(req, output, None, [target_node])
             self.assertEqual(events, ["design", "design-review"])
             self.assertEqual(old_path.read_bytes(), old_bytes)
             self.assertFalse((output / "baseline-requirements.yaml").exists())
             self.assertFalse((output / "requirements.yaml").exists())
-            self.assertIn("inherited formula engine", (output / main.DESIGN_DOCUMENT).read_text())
+            self.assertFalse((output / main.DESIGN_DOCUMENT).exists())
+            self.assertIn("inherited formula engine", (output / stage).read_text())
 
 
 if __name__ == "__main__":

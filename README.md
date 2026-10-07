@@ -29,19 +29,30 @@ prerequisite nodes. Ancestor and prerequisite records omit `scenarios` and `chil
 completed leaves are not included. At session start the runner provides a Git handoff and requires
 the model to inspect its local Git status/log. Test-agent handoffs stop at their allowed snapshot.
 
-Before the first remaining leaf, a separate design agent receives a byte-for-byte copy of the
-complete `requirements.yaml` in its private workspace and reads it with file tools; the YAML is
-not embedded in its initial prompt. It also inspects the existing starter application and its
-general-purpose `ARCHITECTURE.md`. It may write only `docs/architecture.md`, a concise technical
-route and cross-feature contract. A separate design-review agent then reads the complete YAML
-and draft with file tools, checks concrete design claims against requirement exceptions, and may
-correct only that document. The recommended length is 10,000-12,000 characters when warranted,
-with a 15,000-character hard limit; shorter complete designs are acceptable. The runner requires
-an explicit review verdict, validates the final document, and checkpoints it before starting leaf
-agents. A resumed run reuses an existing design document or creates and reviews one if missing.
-The document is read-only to later agents and remains visible in test snapshots, including older
-snapshot revisions that predate its commit. Requirement YAML takes precedence over design choices;
-test agents may use the design to understand structure, never as an acceptance oracle.
+Before the first remaining leaf, ONE persistent design session designs the probe-selected nodes
+in dependency order, one node per turn, skipping unchanged nodes. The design agent receives byte-for-byte copies of the current
+`requirements.yaml` and available initial-round YAML in its private workspace and reads them with
+bounded file queries; the YAML is not embedded in its initial prompt. It still reads existing
+design documents, `ARCHITECTURE.md`, and relevant application code. For a modified node, it compares
+that node's old and new requirements and proposes the smallest, simplest compatible change within
+the existing architecture. For a new node, it directly explains how to implement it using existing
+capabilities. It writes `docs/node-designs/<normalized-node-id>.md` and may directly update the
+existing `docs/architecture.md` if requirement changes make that overall design outdated. Such
+updates preserve compatible architecture and explain the requirement change that necessitates
+them; a still-valid overall design stays unchanged. No new numbered `docs/architecture-*.md`
+document is generated, and node documents are never copied over the overall design.
+Only after ALL node design turns finish, a separate reviewer performs ONE unified review of all
+target node plans, their cross-node contracts, and the existing overall architecture. It may correct
+the target node documents and necessary changes to `docs/architecture.md`.
+Each node document has a 3,000-character prompt limit and a 4,000-character validation limit;
+these limits do not truncate the existing overall design. Shorter complete node plans are preferred.
+The runner requires an explicit review verdict covering all target documents and the overall design,
+then validates and checkpoints all design changes together before starting leaf agents.
+A resumed run reuses valid node documents, creates missing ones in one persistent session, and
+then reviews all target documents together. Node designs are
+read-only to later agents and remain visible in test snapshots, including older revisions that
+predate their commits. Requirement YAML takes precedence over design choices; test agents may use
+designs to understand structure, never as an acceptance oracle.
 
 Every agent runs in a private workspace under an inherited Linux Landlock filesystem allowlist.
 Test agents can inspect a sanitized, read-only application snapshot at `.runtime/template`,

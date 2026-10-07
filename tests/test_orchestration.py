@@ -317,34 +317,18 @@ class DesignPhaseTests(unittest.TestCase):
         self.assertRegex(main._design_review_developer_instructions(), r"3,000\s+characters")
         self.assertIn("check docs/", prompt.lower())
 
-    def test_design_budget_counts_current_yaml_top_level_nodes(self):
+    def test_design_budget_is_per_node(self):
+        self.assertEqual(main.DESIGN_PROMPT_CHARS_PER_NODE, 3_000)
+        self.assertEqual(main.DESIGN_MAX_CHARS_PER_NODE, 4_000)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            requirements = root / "requirements"
-            requirements.mkdir()
-            target = root / main.DESIGN_DOCUMENT
-            target.parent.mkdir()
-            for count, prompt_limit, max_chars in ((2, 6_000, 8_000), (5, 15_000, 20_000)):
-                (requirements / "requirements.yaml").write_text(yaml.safe_dump({
-                    "id": "ROOT",
-                    "children": [
-                        {"id": f"REQ-{index}", "children": [{"id": f"REQ-{index}-1"}]}
-                        for index in range(1, count + 1)
-                    ],
-                }))
-                self.assertEqual(main._design_document_limits(requirements),
-                                 (count, prompt_limit, max_chars))
-                for prompt in (
-                    main._design_prompt(prompt_limit=prompt_limit),
-                    main._design_developer_instructions(prompt_limit=prompt_limit),
-                    main._design_review_developer_instructions(prompt_limit=prompt_limit),
-                ):
-                    self.assertRegex(prompt, rf"{prompt_limit:,}\s+characters")
-                target.write_text("x" * max_chars)
-                self.assertEqual(len(main._validate_design_document(root, max_chars=max_chars)), max_chars)
-                target.write_text("x" * (max_chars + 1))
-                with self.assertRaisesRegex(RuntimeError, f"100-{max_chars}"):
-                    main._validate_design_document(root, max_chars=max_chars)
+            target = root / "docs/node-designs/req_1.md"
+            target.parent.mkdir(parents=True)
+            target.write_text("x" * 4_000)
+            self.assertEqual(len(main._validate_design_document(root, str(target.relative_to(root)))), 4_000)
+            target.write_text("x" * 4_001)
+            with self.assertRaisesRegex(RuntimeError, "100-4000"):
+                main._validate_design_document(root, str(target.relative_to(root)))
 
     def test_role_prompts_do_not_require_using_every_template_component(self):
         instructions = (
@@ -360,7 +344,7 @@ class DesignPhaseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             output, requirements = root / "output", root / "requirements"
-            stage_document = "docs/architecture-1-2.md"
+            stage_document = "docs/node-designs/req_1.md"
             output.mkdir()
             requirements.mkdir()
             (requirements / "requirements.yaml").write_text(
@@ -369,11 +353,12 @@ class DesignPhaseTests(unittest.TestCase):
             (output / "README.md").write_text("starter application")
             (output / "docs").mkdir()
             (output / "docs/architecture-0.md").write_text("Earlier-stage design")
+            (output / main.DESIGN_DOCUMENT).write_text("Existing overall architecture")
             for command in (
                 ["git", "init", "-q"],
                 ["git", "config", "user.name", "Test"],
                 ["git", "config", "user.email", "test@localhost"],
-                ["git", "add", "README.md", "docs/architecture-0.md"],
+                ["git", "add", "README.md", "docs"],
                 ["git", "commit", "-qm", "baseline"],
             ):
                 subprocess.run(command, cwd=output, check=True)
@@ -389,7 +374,7 @@ class DesignPhaseTests(unittest.TestCase):
                     self.assertEqual = unittest.TestCase().assertEqual
                     self.assertIn = unittest.TestCase().assertIn
                     self.assertIn(role, {"design", "design-review"})
-                    self.assertEqual(allowed_files, {stage_document})
+                    self.assertEqual(allowed_files, {stage_document, main.DESIGN_DOCUMENT})
                     self.assertEqual((workspace / "README.md").read_text(), "starter application")
                     self.assertEqual((workspace / "docs/architecture-0.md").read_text(), "Earlier-stage design")
                     self.assertEqual(
@@ -428,26 +413,189 @@ class DesignPhaseTests(unittest.TestCase):
                     pass
 
             with patch.object(main, "IsolatedAgent", DesignAgent):
-                main._run_design_phase(requirements, output, "test-model", stage_document)
+                main._run_design_phase(requirements, output, "test-model",
+                                       [{"node_id": "REQ-1", "document_path": stage_document}])
             self.assertTrue((output / stage_document).is_file())
             self.assertTrue((output / main.DESIGN_DOCUMENT).is_file())
             committed = subprocess.run(
                 ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
                 cwd=output, check=True, capture_output=True, text=True,
             ).stdout.splitlines()
-            self.assertEqual(set(committed), {stage_document, main.DESIGN_DOCUMENT})
+            self.assertEqual(set(committed), {stage_document})
             self.assertEqual(events, [("start", "design"), ("start", "design-review")])
             self.assertIn("Creating a branch points to an existing commit.",
                           (output / stage_document).read_text())
-            self.assertEqual((output / main.DESIGN_DOCUMENT).read_text(), (output / stage_document).read_text())
+            self.assertEqual((output / main.DESIGN_DOCUMENT).read_text(), "Existing overall architecture")
             self.assertEqual((output / "docs/architecture-0.md").read_text(), "Earlier-stage design")
             self.assertNotIn("Every branch action", (output / main.DESIGN_DOCUMENT).read_text())
             message = subprocess.run(
                 ["git", "log", "-1", "--format=%s"], cwd=output,
                 check=True, capture_output=True, text=True,
             ).stdout.strip()
-            self.assertEqual(message, "design: establish reviewed global architecture")
+            self.assertEqual(message, "design: review all node plans")
             self.assertFalse((output / "requirements.yaml").exists())
+
+    def test_design_updates_overall_architecture_in_place_and_reviews_both_documents(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output, requirements = root / "output", root / "requirements"
+            output.mkdir()
+            requirements.mkdir()
+            (requirements / "requirements.yaml").write_text("id: ROOT\nchildren:\n- id: REQ-1\n")
+            architecture = output / main.DESIGN_DOCUMENT
+            architecture.parent.mkdir()
+            inherited_detail = "Keep existing storage and API contracts.\n" * 150
+            architecture.write_text("# Architecture\nAlways rebuild state.\n" + inherited_detail)
+            historical = output / "docs/architecture-0.md"
+            historical.write_text("Historical architecture")
+            for command in (
+                ["git", "init", "-q"], ["git", "config", "user.name", "Test"],
+                ["git", "config", "user.email", "test@localhost"],
+                ["git", "add", "docs"], ["git", "commit", "-qm", "baseline"],
+            ):
+                subprocess.run(command, cwd=output, check=True)
+            node_path = "docs/node-designs/req_1.md"
+            case = self
+
+            class DesignAgent(IsolatedAgent):
+                def __init__(self, workspace, output_dir, requirements_dir, role,
+                             allowed_files, model, instructions):
+                    self.workspace, self.output_dir, self.requirements_dir = workspace, output_dir, requirements_dir
+                    self.role, self.test_files = role, allowed_files
+                    self.baseline, self.pending_snapshot = self._snapshot(), None
+                    self.process = SimpleNamespace(poll=lambda: None)
+                    case.assertEqual(allowed_files, {node_path, main.DESIGN_DOCUMENT})
+                    case.assertIn("docs/architecture.md outdated", instructions)
+
+                def run(self, prompt, *, sync=True):
+                    target = self.workspace / main.DESIGN_DOCUMENT
+                    if self.role == "design":
+                        node = self.workspace / node_path
+                        node.parent.mkdir(parents=True)
+                        node.write_text("# REQ-1\nReuse existing modules and change only this node's state update.\n" * 3)
+                        target.write_text(target.read_text().replace("Always rebuild state.", "Reuse state."))
+                        response = "Updated an outdated state decision for REQ-1."
+                    else:
+                        target.write_text(target.read_text().replace("Reuse state.", "Reuse compatible state; invalidate changed entries."))
+                        response = "Corrected only the overall state rule for REQ-1.\nDESIGN_REVIEW: REVISED"
+                    current = self._snapshot()
+                    self._changed_files(current)
+                    self.pending_snapshot = current
+                    return SimpleNamespace(error=None, final_response=response)
+
+                def close(self):
+                    pass
+
+            with patch.object(main, "IsolatedAgent", DesignAgent):
+                main._run_design_phase(requirements, output, None,
+                                       [{"node_id": "REQ-1", "document_path": node_path}])
+            self.assertIn("Reuse compatible state; invalidate changed entries.", architecture.read_text())
+            self.assertIn(inherited_detail, architecture.read_text())
+            self.assertGreater(len(architecture.read_text()), main.DESIGN_MAX_CHARS_PER_NODE)
+            self.assertEqual(historical.read_text(), "Historical architecture")
+            self.assertEqual(sorted(path.name for path in (output / "docs").glob("architecture-*.md")),
+                             ["architecture-0.md"])
+            committed = subprocess.run(
+                ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+                cwd=output, check=True, capture_output=True, text=True,
+            ).stdout.splitlines()
+            self.assertEqual(set(committed), {node_path, main.DESIGN_DOCUMENT})
+
+    def test_one_design_session_handles_all_nodes_before_one_unified_review(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output, requirements = root / "output", root / "requirements"
+            output.mkdir()
+            requirements.mkdir()
+            (requirements / "requirements.yaml").write_text("id: ROOT\nchildren:\n- id: A\n- id: B\n")
+            architecture = output / main.DESIGN_DOCUMENT
+            architecture.parent.mkdir()
+            architecture.write_text("Existing overall architecture")
+            for command in (
+                ["git", "init", "-q"], ["git", "config", "user.name", "Test"],
+                ["git", "config", "user.email", "test@localhost"],
+                ["git", "add", "docs"], ["git", "commit", "-qm", "baseline"],
+            ):
+                subprocess.run(command, cwd=output, check=True)
+            targets = [{"node_id": node, "status": "new", "baseline_node_id": None,
+                        "document_path": f"docs/node-designs/{node.lower()}.md"} for node in ("A", "B")]
+            events, sessions = [], []
+            case = self
+
+            class DesignAgent(IsolatedAgent):
+                def __init__(self, workspace, output_dir, requirements_dir, role,
+                             allowed_files, model, instructions):
+                    self.workspace, self.output_dir, self.requirements_dir = workspace, output_dir, requirements_dir
+                    self.role, self.test_files = role, allowed_files
+                    self.baseline, self.pending_snapshot = self._snapshot(), None
+                    self.process = SimpleNamespace(poll=lambda: None)
+                    sessions.append(self)
+                    events.append(("start", role))
+                    if role == "design":
+                        case.assertIn("ONE persistent design session", instructions)
+                    else:
+                        case.assertIn("unified review", instructions)
+                        for target in targets:
+                            case.assertTrue((workspace / target["document_path"]).is_file())
+
+                def run(self, prompt, *, sync=True):
+                    if self.role == "design":
+                        target = next(json.loads(line.strip()) for line in prompt.splitlines()
+                                      if line.strip().startswith("{"))
+                        node = target["node_id"]
+                        events.append(("design", node))
+                        case.assertEqual(self.test_files, {target["document_path"], main.DESIGN_DOCUMENT})
+                        other = targets[1] if node == "A" else targets[0]
+                        with case.assertRaisesRegex(RuntimeError, "outside its leaf scope"):
+                            self._changed_files({**self._snapshot(), other["document_path"]: "forbidden"})
+                        if node == "B":
+                            case.assertIn("SAME session", prompt)
+                            case.assertTrue((self.workspace / targets[0]["document_path"]).is_file())
+                        document = self.workspace / target["document_path"]
+                        document.parent.mkdir(parents=True, exist_ok=True)
+                        document.write_text(f"# Node {node}\nReuse existing interfaces for this node's minimal implementation.\n" * 3)
+                        response = "Draft complete"
+                    else:
+                        events.append(("review", "A+B"))
+                        case.assertIn('"node_id": "A"', prompt)
+                        case.assertIn('"node_id": "B"', prompt)
+                        document = self.workspace / targets[0]["document_path"]
+                        document.write_text(document.read_text() + "Coordinate shared state with node B.\n")
+                        response = "Checked both nodes and shared state.\nDESIGN_REVIEW: REVISED"
+                    current = self._snapshot()
+                    self._changed_files(current)
+                    self.pending_snapshot = current
+                    return SimpleNamespace(error=None, final_response=response)
+
+                def close(self):
+                    events.append(("close", self.role))
+
+            with patch.object(main, "IsolatedAgent", DesignAgent):
+                main._run_design_phase(requirements, output, None, targets)
+            self.assertEqual([agent.role for agent in sessions], ["design", "design-review"])
+            self.assertEqual(events, [("start", "design"), ("design", "A"), ("design", "B"),
+                                     ("close", "design"), ("start", "design-review"),
+                                     ("review", "A+B"), ("close", "design-review")])
+            self.assertIn("Coordinate shared state with node B.",
+                          (output / targets[0]["document_path"]).read_text())
+            commit_count = subprocess.run(["git", "rev-list", "--count", "HEAD"], cwd=output,
+                                          check=True, capture_output=True, text=True).stdout.strip()
+            self.assertEqual(commit_count, "2")
+
+    def test_existing_overall_design_cannot_be_deleted_or_emptied(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            node_path = "docs/node-designs/req_1.md"
+            node = root / node_path
+            node.parent.mkdir(parents=True)
+            node.write_text("A complete minimal node plan. " * 6)
+            architecture = root / main.DESIGN_DOCUMENT
+            allowed = {node_path, main.DESIGN_DOCUMENT}
+            for missing in (True, False):
+                if not missing:
+                    architecture.write_text("  \n")
+                with self.assertRaisesRegex(RuntimeError, "must remain a nonempty regular file"):
+                    main._validate_design_outputs(root, node_path, allowed)
 
     def test_design_review_requires_consistent_explicit_verdict(self):
         self.assertEqual(main._validate_design_review_response(
@@ -486,15 +634,15 @@ class DesignPhaseTests(unittest.TestCase):
                     self.process = SimpleNamespace(poll=lambda: None)
 
                 def run(self, prompt, *, sync=True):
-                    target = self.workspace / main.DESIGN_DOCUMENT
+                    target = self.workspace / "docs/node-designs/req_1.md"
                     target.parent.mkdir(parents=True)
                     target.write_text("# Architecture\n" + "A valid design sentence. " * 8)
                     return SimpleNamespace(error=None)
 
                 def sync_changes(self):
-                    target = self.output_dir / main.DESIGN_DOCUMENT
+                    target = self.output_dir / "docs/node-designs/req_1.md"
                     target.parent.mkdir(parents=True)
-                    target.write_bytes((self.workspace / main.DESIGN_DOCUMENT).read_bytes())
+                    target.write_bytes((self.workspace / "docs/node-designs/req_1.md").read_bytes())
 
                 def close(self):
                     pass
@@ -502,13 +650,14 @@ class DesignPhaseTests(unittest.TestCase):
             with patch.object(main, "IsolatedAgent", DesignAgent), \
                  patch.object(main, "_run_design_review_phase", side_effect=RuntimeError("review failed")):
                 with self.assertRaisesRegex(RuntimeError, "review failed"):
-                    main._run_design_phase(requirements, output, "test-model")
+                    main._run_design_phase(requirements, output, "test-model",
+                                           [{"node_id": "REQ-1", "document_path": "docs/node-designs/req_1.md"}])
             message = subprocess.run(
                 ["git", "log", "-1", "--format=%s"], cwd=output,
                 check=True, capture_output=True, text=True,
             ).stdout.strip()
             self.assertEqual(message, "baseline")
-            self.assertTrue((output / main.DESIGN_DOCUMENT).is_file())
+            self.assertTrue((output / "docs/node-designs/req_1.md").is_file())
 
     def test_design_document_validation_rejects_missing_or_long_output(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -543,6 +692,8 @@ class DesignPhaseTests(unittest.TestCase):
             agent._changed_files({**agent.baseline, main.DESIGN_DOCUMENT: "revised"})
         with self.assertRaisesRegex(RuntimeError, "read-only"):
             agent._changed_files({**agent.baseline, "docs/architecture-1-2.md": "revised"})
+        with self.assertRaisesRegex(RuntimeError, "read-only"):
+            agent._changed_files({**agent.baseline, "docs/node-designs/req_1.md": "new"})
         self.assertEqual(agent._changed_files({**agent.baseline, "backend/src/app.js": "new"}),
                          {"backend/src/app.js"})
         self.assertEqual(agent._changed_files({**agent.baseline, ".gitignore": "new"}),
@@ -1256,7 +1407,8 @@ class RequirementContextTests(unittest.TestCase):
             Path(directory, "requirements.yaml").write_text(yaml.safe_dump(root))
             modules = main.load_root_modules(Path(directory))
             self.assertEqual([module.node_id for module in modules], ["REQ-3-1", "REQ-4-1"])
-            self.assertEqual(main._stage_design_document(modules), "docs/architecture-3-4.md")
+            self.assertEqual([main._node_design_document(module) for module in modules],
+                             ["docs/node-designs/req_3_1.md", "docs/node-designs/req_4_1.md"])
             self.assertEqual(modules[0].dependency_context, ())
             self.assertEqual(modules[0].prerequisite_ids, ())
             self.assertEqual([node["id"] for node in modules[1].dependency_context], ["REQ-3-1"])
@@ -1941,6 +2093,9 @@ class KernelIsolationTests(unittest.TestCase):
             design = output / main.DESIGN_DOCUMENT
             design.parent.mkdir(parents=True)
             design.write_text("# Architecture\nShared run design\n")
+            node_design = output / main._node_design_document(b)
+            node_design.parent.mkdir(parents=True)
+            node_design.write_text("Node B implementation plan")
             commit("design after old snapshot revision")
 
             self.assertEqual(main._resume_test_snapshot_revision(output, a), baseline)
@@ -1955,6 +2110,8 @@ class KernelIsolationTests(unittest.TestCase):
             self.assertEqual((workspace / "backend/app.js").read_text(), "implementation A")
             self.assertEqual((workspace / main.DESIGN_DOCUMENT).read_text(),
                              "# Architecture\nShared run design\n")
+            self.assertEqual((workspace / node_design.relative_to(output)).read_text(),
+                             "Node B implementation plan")
             self.assertEqual((workspace / a_test.relative_to(output)).read_text(), "test A")
             self.assertFalse((workspace / b_test.relative_to(output)).exists())
             self.assertNotIn("custom tests B", main._git_handoff(output, revision=revision))

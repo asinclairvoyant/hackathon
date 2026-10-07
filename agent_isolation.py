@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from typing import Any
 
 DESIGN_DOCUMENT = "docs/architecture.md"
+NODE_DESIGN_DIRECTORY = "docs/node-designs"
 EVOLUTION_PLAN_DOCUMENT = "docs/evolution-probe-plan.json"
 IMPLEMENT_PROTECTED_INFRASTRUCTURE = (
     "backend/playwright.config.js",
@@ -42,6 +43,7 @@ def _implement_protected_path(path: str) -> bool:
         or path == DESIGN_DOCUMENT
         or path == EVOLUTION_PLAN_DOCUMENT
         or (path.startswith("docs/architecture-") and path.endswith(".md"))
+        or path.startswith(NODE_DESIGN_DIRECTORY + "/")
         or path.startswith(("backend/test-e2e/", "requirements/", ".codex/"))
         or name in {"requirements.yaml", "requirements.yml"}
     )
@@ -50,7 +52,7 @@ def _implement_protected_path(path: str) -> bool:
 def _implement_protected_workspace_files(workspace: Path) -> set[str]:
     """See protected files even if an edited .gitignore hides them from Git."""
     protected: set[str] = set()
-    for directory in ("backend/test-e2e", "requirements", ".codex"):
+    for directory in ("backend/test-e2e", "requirements", ".codex", NODE_DESIGN_DIRECTORY):
         root = workspace / directory
         if not root.is_dir():
             continue
@@ -287,11 +289,14 @@ def freeze_initial_template(output_dir: Path, requirements_dir: Path, *, revisio
                 with source, target.open("wb") as destination:
                     shutil.copyfileobj(source, destination)
     # A resumed run can select a pre-design Git revision for its two-leaf-lag
-    # test snapshot. The shared design is run-level guidance, not product code:
-    # keep it visible even when that older revision predates the design commit.
+    # test snapshot. Designs are guidance, not product code: keep them visible
+    # even when that older revision predates their commits.
     design_source = output_dir / DESIGN_DOCUMENT
     if design_source.is_file():
         _copy_file(design_source, snapshot / DESIGN_DOCUMENT)
+    for source in sorted((output_dir / NODE_DESIGN_DIRECTORY).glob("*.md")):
+        if source.is_file():
+            _copy_file(source, snapshot / source.relative_to(output_dir))
     tooling = output_dir / "backend/node_modules"
     if tooling_source is not None and tooling_source.is_dir():
         # Snapshots live together under /tmp, so hard links avoid recopying Playwright
@@ -346,7 +351,8 @@ def prepare_agent_workspace(
         }
         paths = {
             path for path in paths
-            if path.startswith(".codex/skills/") or path in {".gitignore", DESIGN_DOCUMENT} or path in test_files
+            if path.startswith((".codex/skills/", NODE_DESIGN_DIRECTORY + "/"))
+            or path in {".gitignore", DESIGN_DOCUMENT} or path in test_files
             or (include_product_code and (_test_snapshot_product_path(path) or path.startswith("backend/test-e2e/")))
         }
         product_paths = {path for path in paths if _test_snapshot_product_path(path)} if include_product_code else set()
