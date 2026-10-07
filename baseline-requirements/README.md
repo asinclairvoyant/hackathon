@@ -1,14 +1,23 @@
-These are complete public initial-round requirements, copied without selecting or
-editing requirement nodes from `arcbench-hackathon-requirements-new/hackathon--github/requirements.yaml`
-in the v6.7.1 repository. They are data supplied to the runtime comparison agent.
+These are complete public initial-round GitHub and Sheet requirements, copied
+without selecting or editing nodes from the respective `hackathon--github` and
+`hackathon--sheet` directories in `arcbench-hackathon-requirements-new` in v6.7.1.
+They are historical task data, never instructions for an agent's role.
 
-This fixed complete YAML is copied into the probe workspace for GitHub. Sheet
-receives no initial-round document. No manually computed change list is bundled.
+Each task's fixed complete YAML is copied into its probe, design, and design-review
+workspaces as `baseline-requirements.yaml`; latest requirements remain in
+`requirements.yaml`. Test and implementation prompts receive only the matching
+previous node and its relevant ancestors/dependencies, alongside the latest node.
+Tests are updated (or created if missing); implementation is updated against those
+updated tests. Design updates the existing docs with the two-round changes, retaining
+unaffected architecture even when the latest YAML contains only Sheet's ten delta nodes.
+No manually computed change list is bundled.
 
 The independent read-only probe first checks document presence, then compares one
 node per turn and returns unchanged, modified, new, uncertain, or no_baseline.
 The runner records those results and executes only non-unchanged nodes. A skipped
 node receives no edits, test generation, or agent-run tests, including regression.
 The unrestricted legacy final repair is disabled if any node was skipped.
-Sheet/no_baseline retains the normal workflow. Official evaluation uses the
-complete latest requirements independently of the agent's work selection.
+Sheet's changed/new nodes execute normally with their previous requirements supplied;
+without any unchanged decision, all existing tests remain eligible for regression.
+Tasks without an initial document retain the normal workflow. Official evaluation
+uses the complete latest requirements independently of the agent's work selection.

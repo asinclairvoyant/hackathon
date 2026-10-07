@@ -2814,7 +2814,7 @@ class PipelinedWorkflowTests(unittest.TestCase):
         def selected(requirements, output, modules, model, **kwargs):
             return [main.replace(modules[-1], index=1, total=1)], True
 
-        with patch.object(main, "_github_evolution_execution_modules", side_effect=selected), \
+        with patch.object(main, "_evolution_execution_modules", side_effect=selected), \
              patch.object(main, "_run_final_review_phase") as final_review:
             events, error, _ = self.exercise()
         self.assertIsNone(error)

@@ -121,10 +121,10 @@ class AgentEvolutionPlanTests(unittest.TestCase):
             target = output / main.EVOLUTION_PLAN_PATH
             target.parent.mkdir(parents=True)
             target.write_text(json.dumps(plan))
-            with patch.object(main, "_github_baseline_requirements", return_value=baseline), \
+            with patch.object(main, "_initial_baseline_requirements", return_value=baseline), \
                  patch.object(main, "IsolatedAgent") as agent:
-                selected, planned = main._github_evolution_execution_modules(latest, output, modules, None)
-                again, _ = main._github_evolution_execution_modules(latest, output, modules, None, resume_completed=1)
+                selected, planned = main._evolution_execution_modules(latest, output, modules, None)
+                again, _ = main._evolution_execution_modules(latest, output, modules, None, resume_completed=1)
             agent.assert_not_called()
             self.assertTrue(planned)
             self.assertEqual([item.node_id for item in selected], ["B", "C", "D"])
@@ -192,9 +192,9 @@ class AgentEvolutionPlanTests(unittest.TestCase):
                 def close(self):
                     shutil.rmtree(self.workspace)
 
-            with patch.object(main, "_github_baseline_requirements", return_value=baseline), \
+            with patch.object(main, "_initial_baseline_requirements", return_value=baseline), \
                  patch.object(main, "IsolatedAgent", ModelStub):
-                selected, _ = main._github_evolution_execution_modules(latest, output, modules, None)
+                selected, _ = main._evolution_execution_modules(latest, output, modules, None)
             self.assertEqual(events, [(latest / "requirements.yaml").read_bytes(), baseline.read_bytes()])
             self.assertEqual(probed_nodes, ["A", "B", "C", "D"])
             self.assertEqual([item.node_id for item in selected], ["B", "C", "D"])
@@ -203,7 +203,7 @@ class AgentEvolutionPlanTests(unittest.TestCase):
             self.assertFalse((output / "requirements.yaml").exists())
             self.assertEqual((output / "app.js").read_text(), "inherited")
 
-    def test_sheet_probe_reports_missing_initial_document_once_and_keeps_all_nodes(self):
+    def test_no_baseline_probe_reports_missing_document_once_and_keeps_all_nodes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             latest, _, modules, _, _ = self.fixture(root)
@@ -241,8 +241,9 @@ class AgentEvolutionPlanTests(unittest.TestCase):
                 def close(self):
                     shutil.rmtree(self.workspace)
 
-            with patch.object(main, "IsolatedAgent", SheetProbe):
-                selected, _ = main._github_evolution_execution_modules(latest, output, modules, None,
+            with patch.object(main, "_initial_baseline_requirements", return_value=None), \
+                 patch.object(main, "IsolatedAgent", SheetProbe):
+                selected, _ = main._evolution_execution_modules(latest, output, modules, None,
                                                                        resume_completed=2)
             self.assertEqual(len(turns), 1)
             self.assertEqual([item.node_id for item in selected], [item.node_id for item in modules])
@@ -318,7 +319,7 @@ class AgentEvolutionPlanTests(unittest.TestCase):
             original = root / "app.js"
             original.write_text("unchanged application")
             with patch.object(main, "_prepare_checkpoint_repo"), \
-                 patch.object(main, "_github_evolution_execution_modules", return_value=([], True)), \
+                 patch.object(main, "_evolution_execution_modules", return_value=([], True)), \
                  patch.object(main, "_run_design_phase") as design, \
                  patch.object(main, "_ensure_dependencies") as dependencies, \
                  patch.object(main, "_ensure_playwright_browser") as browser, \
@@ -348,10 +349,10 @@ class AgentEvolutionPlanTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             latest, baseline, modules, _, _ = self.fixture(root)
-            with patch.object(main, "_github_baseline_requirements", return_value=baseline), \
+            with patch.object(main, "_initial_baseline_requirements", return_value=baseline), \
                  patch.object(main, "IsolatedAgent") as agent:
                 with self.assertRaisesRegex(RuntimeError, "Cannot resume optimized"):
-                    main._github_evolution_execution_modules(latest, root, modules, None, resume_completed=1)
+                    main._evolution_execution_modules(latest, root, modules, None, resume_completed=1)
             agent.assert_not_called()
 
     def test_implementation_agent_cannot_mutate_evolution_decisions(self):
