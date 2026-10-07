@@ -3777,7 +3777,7 @@ def _github_evolution_execution_modules(
         skipped = _validate_evolution_plan(plan_path, modules, baseline, hashes)
         print("[codex][probe] reused validated per-node decisions", flush=True)
     else:
-        if resume_completed:
+        if resume_completed and baseline is not None:
             raise RuntimeError("Cannot resume optimized execution without its original probe plan")
         _set_failure_context(stage="evolution_probe", phase="probe")
         workspace = prepare_agent_workspace(output_dir, requirements_dir, "probe", set())

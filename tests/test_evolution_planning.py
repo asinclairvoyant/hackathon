@@ -242,7 +242,8 @@ class AgentEvolutionPlanTests(unittest.TestCase):
                     shutil.rmtree(self.workspace)
 
             with patch.object(main, "IsolatedAgent", SheetProbe):
-                selected, _ = main._github_evolution_execution_modules(latest, output, modules, None)
+                selected, _ = main._github_evolution_execution_modules(latest, output, modules, None,
+                                                                       resume_completed=2)
             self.assertEqual(len(turns), 1)
             self.assertEqual([item.node_id for item in selected], [item.node_id for item in modules])
             self.assertIsNone(main._probe_test_directories(output))
