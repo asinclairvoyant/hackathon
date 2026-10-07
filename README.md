@@ -140,6 +140,21 @@ state, or that an external evaluator uses the same database and page entry.
 Deployment startup and requirement-defined initial data need separate verification.
 Do not treat a passing gate, or its final test fixture, as a deployable initial state.
 
+Design, implementation and final-review instructions now distinguish test-only
+fixtures from requirement-defined product initial data. When the requirement says
+the system pre-provisions records, the application must provide them through its
+ordinary startup unless a supplied public contract explicitly assigns that work
+elsewhere. Product JSON lives outside `backend/test-e2e/`; do not merge the fixture
+library or preload expected operation results. Initialization must preserve inherited
+records and use persistent, transactional dataset keys so restarts cannot undo user
+edits, renames or deletions. Final review must separately verify real startup on
+fresh and inherited database copies and preservation after edit/save/restart;
+unexecuted checks are UNVERIFIED, even when the seeded gates pass.
+`examples/startup_data.cjs` demonstrates schema-neutral transactional import receipts
+with the existing SQLite facade. It is an optional implementation pattern, not an
+automatic import of any task data; applications still need a requirement-derived
+manifest and an explicit call from their normal startup entrypoint.
+
 Each implementation attempt must pass:
 
 - Current leaf tests, on every attempt.
