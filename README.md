@@ -128,6 +128,18 @@ title when needed. The original scenario files are unchanged and the copies are 
 runner parses JSON reports to reject missing, failed, flaky, or skipped cases. Dependencies and
 browser installation are managed by the trusted runner.
 
+Each gate allocates a private temporary SQLite file before build and discovery.
+Both `ARC_DB_FILE` and `DATABASE_FILE` are set to that absolute path for all gate
+subprocesses; inherited deployment database paths are never passed to the reset
+harness. The server is stopped before its temporary database is removed, including
+on failure. The caller's environment and delivered database are left unchanged.
+
+These gates exercise `src/app.js` through the runner's fixture/reset server. They
+do not establish that `npm start` / `src/index.js` prepares the required initial
+state, or that an external evaluator uses the same database and page entry.
+Deployment startup and requirement-defined initial data need separate verification.
+Do not treat a passing gate, or its final test fixture, as a deployable initial state.
+
 Each implementation attempt must pass:
 
 - Current leaf tests, on every attempt.

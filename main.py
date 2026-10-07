@@ -2576,6 +2576,25 @@ def _run_scenario_tests(
     review_details: list[str] | None = None,
     case_errors: list[FailedPlaywrightCaseError] | None = None,
 ) -> tuple[bool, str]:
+    # The harness deletes its selected database at startup and before every
+    # case. Never let it inherit the delivered application's database path.
+    # Scope the entire gate: discovery may import application modules too.
+    with tempfile.TemporaryDirectory(prefix="arcbench-gate-db-") as temporary:
+        database_path = str((Path(temporary) / "gate.sqlite").resolve())
+        run_env = dict(os.environ, ARC_DB_FILE=database_path, DATABASE_FILE=database_path)
+        return _run_scenario_tests_in_environment(
+            output_dir, test_specs, review_details, case_errors, run_env=run_env,
+        )
+
+
+def _run_scenario_tests_in_environment(
+    output_dir: Path,
+    test_specs: list[ScenarioTestSpec],
+    review_details: list[str] | None = None,
+    case_errors: list[FailedPlaywrightCaseError] | None = None,
+    *,
+    run_env: dict[str, str],
+) -> tuple[bool, str]:
     timeout_seconds = max(1, int(os.environ.get("ARCBENCH_SCENARIO_TEST_TIMEOUT", "120")))
     backend_dir = output_dir / "backend"
     frontend_dir = output_dir / "frontend"
@@ -2591,7 +2610,7 @@ def _run_scenario_tests(
         build_command,
         cwd=frontend_dir,
         timeout_seconds=timeout_seconds,
-        env=os.environ.copy(),
+        env=run_env,
     )
     report_parts.append(f"$ cd frontend && {shlex.join(build_command)}")
     if build_error is not None:
@@ -2609,7 +2628,7 @@ def _run_scenario_tests(
         list_command,
         cwd=backend_dir,
         timeout_seconds=timeout_seconds,
-        env=os.environ.copy(),
+        env=run_env,
     )
     report_parts.append(f"$ cd backend && {shlex.join(list_command)}")
     if list_error is not None:
@@ -2661,7 +2680,7 @@ def _run_scenario_tests(
               f"source={seed_file}", flush=True)
     wrapper_paths: list[Path] = []
     wrapper_to_source: dict[str, str] = {}
-    run_env = os.environ.copy()
+    run_env = run_env.copy()
     run_env["ARC_E2E_PREBUILT"] = "1"
     run_env["ARC_E2E_RESET_TOKEN"] = secrets.token_urlsafe(32)
     run_env["ARC_E2E_SEED_MAP"] = json.dumps(seed_map, ensure_ascii=True)
