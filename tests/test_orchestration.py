@@ -55,7 +55,7 @@ class TemplateCopyTests(unittest.TestCase):
         ):
             subprocess.run(command, cwd=output, check=True)
 
-    def test_bundled_template_copies_when_application_source_is_missing(self):
+    def test_platform_files_preserved_even_when_application_source_is_missing(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             template = root / 'template'
@@ -77,16 +77,16 @@ class TemplateCopyTests(unittest.TestCase):
                 state = main.copy_template_contents(template, output)
 
             self.assertEqual(state, 'missing')
-            self.assertIn('平台 template：原始模板，已覆盖', log.getvalue())
-            self.assertIn('platform_state=missing bundled_copy=applied', log.getvalue())
-            self.assertEqual((output / 'frontend/package.json').read_text(), 'bundled frontend')
-            self.assertEqual((output / 'backend/package.json').read_text(), 'bundled backend')
-            self.assertEqual((output / 'ARCHITECTURE.md').read_text(), 'generic architecture')
-            self.assertEqual((output / 'AGENTS.md').read_text(), 'generic agent guidance')
+            self.assertIn('platform template preserved', log.getvalue())
+            self.assertIn('platform_state=missing bundled_copy=skipped', log.getvalue())
+            self.assertEqual((output / 'frontend/package.json').read_text(), 'platform frontend')
+            self.assertEqual((output / 'backend/package.json').read_text(), 'platform backend')
+            self.assertFalse((output / 'ARCHITECTURE.md').exists())
+            self.assertFalse((output / 'AGENTS.md').exists())
             self.assertEqual((output / 'backend/keep.js').read_text(), 'keep')
             self.assertFalse((output / 'template.yaml').exists())
 
-    def test_untouched_origin_application_receives_bundled_scaffold(self):
+    def test_untouched_origin_application_is_preserved(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             template = root / 'template'
@@ -103,7 +103,7 @@ class TemplateCopyTests(unittest.TestCase):
                 state = main.copy_template_contents(template, output)
 
             self.assertEqual(state, 'origin')
-            self.assertEqual((output / 'frontend/src/App.tsx').read_text(), 'bundled app')
+            self.assertEqual((output / 'frontend/src/App.tsx').read_text(), 'origin app')
             self.assertEqual((output / 'requirements/requirements.yaml').read_text(), 'task requirements')
 
     def test_implemented_platform_is_not_overlaid(self):
@@ -124,7 +124,7 @@ class TemplateCopyTests(unittest.TestCase):
                     state = main.copy_template_contents(template, output)
 
             self.assertEqual(state, 'existing')
-            self.assertIn('平台 template：已有内容，未覆盖', log.getvalue())
+            self.assertIn('platform template preserved', log.getvalue())
             self.assertIn('platform_state=existing bundled_copy=skipped', log.getvalue())
             self.assertIn('Git history is optional', log.getvalue())
             self.assertEqual((output / 'frontend/src/App.tsx').read_text(), 'origin app')
@@ -157,7 +157,7 @@ class TemplateCopyTests(unittest.TestCase):
             self.assertEqual(state, 'existing')
             self.assertEqual((output / 'backend/src/app.js').read_text(), 'implemented REQ-3/4')
 
-    def test_small_unimplemented_origin_variant_receives_bundled_scaffold(self):
+    def test_small_unimplemented_origin_variant_is_preserved(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             template = root / 'template'
@@ -187,7 +187,45 @@ class TemplateCopyTests(unittest.TestCase):
                 state = main.copy_template_contents(template, output)
 
             self.assertEqual(state, 'origin-variant')
-            self.assertEqual((output / 'frontend/src/App.tsx').read_text(), 'bundled frontend' * 100)
+            self.assertEqual((output / 'frontend/src/App.tsx').read_text(),
+                             '<Routes><Route path="/" element={<HomePage />} /></Routes>\n')
+
+    def test_platform_project_does_not_require_any_bundled_template(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / 'platform'
+            output.mkdir()
+            files = {'backend/src/app.js': 'platform application',
+                     'docs/architecture.md': 'initial-round design',
+                     'frontend/package.json': 'platform dependencies',
+                     'requirements/requirements.yaml': 'platform task input'}
+            for relative, content in files.items():
+                path = output / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content)
+            before = {p.relative_to(output).as_posix(): p.read_bytes()
+                      for p in output.rglob('*') if p.is_file()}
+            with patch.object(main.shutil, 'copytree', side_effect=AssertionError('No template copy allowed')), \
+                 patch.object(main.shutil, 'copy2', side_effect=AssertionError('No template copy allowed')):
+                main.copy_template_contents(root / 'absent-bundled-template', output)
+            after = {p.relative_to(output).as_posix(): p.read_bytes()
+                     for p in output.rglob('*') if p.is_file()}
+            self.assertEqual(after, before)
+
+    def test_missing_or_empty_platform_project_fails_without_bundled_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / 'bundled-template'
+            template.mkdir()
+            (template / 'README.md').write_text('Do not install this')
+            output = root / 'platform'
+            with self.assertRaisesRegex(FileNotFoundError, 'Platform-prepared'):
+                main.copy_template_contents(template, output)
+            self.assertFalse(output.exists())
+            output.mkdir()
+            with self.assertRaisesRegex(RuntimeError, 'replacement is disabled'):
+                main.copy_template_contents(template, output)
+            self.assertEqual(list(output.iterdir()), [])
 
     def test_small_implemented_platform_is_preserved_despite_origin_layout(self):
         with tempfile.TemporaryDirectory() as directory:

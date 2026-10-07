@@ -283,35 +283,23 @@ def platform_template_state(output_dir: Path, *, bundled_template_dir: Path | No
 
 
 def copy_template_contents(template_dir: Path, output_dir: Path) -> str:
-    """Copy the bundled scaffold only when no implemented platform is present."""
-    if not template_dir.is_dir():
-        raise FileNotFoundError(f"Starter template directory not found: {template_dir}")
+    """Use the platform project as-is; never copy the bundled application over it."""
+    if not output_dir.is_dir():
+        raise FileNotFoundError(f"Platform-prepared project directory not found: {output_dir}")
+    if not any(output_dir.iterdir()):
+        raise RuntimeError("Platform-prepared project is empty; bundled template replacement is disabled")
 
+    # Classification is diagnostic only: even origin/missing-source variants
+    # are preserved. The two initial YAML inputs live in the agent package and
+    # are projected separately into private comparison/design workspaces.
     state = platform_template_state(output_dir, bundled_template_dir=template_dir)
-    if state == "existing":
-        print(
-            "[codex][TEMPLATE-STATUS] ===== 平台 template：已有内容，未覆盖 ===== "
-            "platform_state=existing bundled_copy=skipped",
-            flush=True,
-        )
-        print("[codex][TEMPLATE-STATUS] Git history is optional; checkpoint setup will "
-              "reuse an existing repo or initialize a new baseline", flush=True)
-        return state
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    for source in sorted(template_dir.iterdir()):
-        if source.name == "template.yaml":
-            continue
-        destination = output_dir / source.name
-        if source.is_dir():
-            shutil.copytree(source, destination, dirs_exist_ok=True)
-        else:
-            shutil.copy2(source, destination)
     print(
-        "[codex][TEMPLATE-STATUS] ===== 平台 template：原始模板，已覆盖 ===== "
-        f"platform_state={state} bundled_copy=applied",
+        "[codex][TEMPLATE-STATUS] platform template preserved; "
+        f"platform_state={state} bundled_copy=skipped",
         flush=True,
     )
+    print("[codex][TEMPLATE-STATUS] Git history is optional; checkpoint setup will "
+          "reuse an existing repo or initialize a new baseline", flush=True)
     return state
 
 
