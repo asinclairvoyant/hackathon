@@ -732,21 +732,20 @@ def _test_locator_policy() -> str:
 
 def _existing_leaf_test_policy() -> str:
     return textwrap.dedent("""
-        Before writing tests, inspect existing acceptance tests for THIS requirement node.
-        Treat them as reusable test code, not as an acceptance oracle. Compare their GIVEN,
-        WHEN, assertions, accessible controls, and seed declarations with the latest supplied
-        requirement and scenarios. Reuse compatible cases and update obsolete expectations;
-        create only missing coverage. Where Modified Feature Description explicitly changes
-        Original Feature Description, test the changed contract while retaining original
-        behavior that is not superseded. Do not blindly recreate tests or carry forward old
-        assertions that conflict with the latest requirement. An existing test is not evidence
-        that the latest requirement is already implemented or satisfied.
-        Keep the prescribed scenario/file mapping and editing scope. If an older test uses a
-        different filename, use it as reference and adapt its relevant cases into the prescribed
-        file; do not edit unrelated or unmapped tests. Existing JSON seeds remain immutable:
-        reuse an exact match, or create a new seed and update this node's declaration.
-        In the final response, briefly identify reused, updated, and newly created coverage.
+        Check only THIS node's test directory and prescribed paths. If tests exist, read
+        and modify them to satisfy the latest YAML; if absent, create them. Preserve compatible
+        cases and update obsolete expectations; create only missing coverage. Modified Feature
+        Description supersedes only the behavior it explicitly changes. Old tests are reusable
+        code, not an acceptance oracle. Keep the prescribed scenario/file mapping and scope;
+        adapt differently named old cases into the prescribed files. Do not list the project's
+        tests or inspect other nodes without a specific setup need. Existing JSON seeds stay
+        immutable: reuse an exact match or create a new one.
     """).strip()
+
+
+def _current_node_has_tests(workspace: Path, test_specs: list[ScenarioTestSpec]) -> bool:
+    directories = {(workspace / spec.test_file).parent for spec in test_specs}
+    return any(path.is_file() for directory in directories for path in directory.glob("*.spec.js"))
 
 
 def _test_developer_instructions(skills_dir: Path, *, implementation_snapshot: bool = False) -> str:
@@ -1104,7 +1103,7 @@ def _test_prompt(
     test_specs: list[ScenarioTestSpec],
     *,
     implementation_snapshot: bool = False,
-    existing_test_files: list[str] | None = None,
+    has_existing_tests: bool | None = None,
 ) -> str:
     context_yaml, current_yaml = _requirements_yaml(module, completed_modules)
     discovery_command = _playwright_list_command_text(test_specs)
@@ -1143,6 +1142,13 @@ def _test_prompt(
         "A read-only baseline snapshot is available at .runtime/template. You may read its "
         "original code and testing configuration, but cannot access leaf implementation work."
     )
+    test_task = (
+        "Current-node tests exist: modify them for the latest requirement; create only missing files."
+        if has_existing_tests is True else
+        "Current-node tests are absent: create the prescribed files for the latest requirement."
+        if has_existing_tests is False else
+        "Check only the current node: modify existing tests, or create tests if absent."
+    )
     return textwrap.dedent(
         f"""
         Create acceptance tests for requirement leaf {module.index}/{module.total}:
@@ -1170,11 +1176,7 @@ def _test_prompt(
         {yaml.safe_dump(mappings, allow_unicode=True, sort_keys=False).strip()}
         ```
 
-        Existing tests for this node in the frozen workspace (inspect before writing):
-        ```json
-        {json.dumps(existing_test_files or [], ensure_ascii=False)}
-        ```
-        {_existing_leaf_test_policy()}
+        {test_task}
 
         Ensure every listed test file exists and covers its latest assigned scenario; update
         an existing mapped file in place rather than recreating it unnecessarily. Create missing
@@ -3490,15 +3492,11 @@ class LeafTestPipeline:
                                                 include_product_code=True,
                                                 snapshot_revision=snapshot_revision)
             skills = workspace / ".codex" / "skills"
+            has_existing_tests = _current_node_has_tests(workspace, specs)
             prompt = _test_prompt(module, self.requirements_dir, list(completed_modules), skills,
                                   _git_handoff(self.output_dir, revision=snapshot_revision), specs,
                                   implementation_snapshot=implementation_snapshot,
-                                  existing_test_files=sorted({
-                                      path.relative_to(workspace).as_posix()
-                                      for spec in specs
-                                      for path in (workspace / spec.test_file).parent.glob("*.spec.js")
-                                      if path.is_file()
-                                  }))
+                                  has_existing_tests=has_existing_tests)
             if concurrent_implementation:
                 prompt += ("\n\nThis is pipelined test preparation. The preceding leaf may still be "
                            "under implementation; prerequisite YAML describes the required contract, "
@@ -3510,7 +3508,9 @@ class LeafTestPipeline:
                                   ))
             seed_library_hashes = _seed_library_hashes(workspace)
             print(f"[codex][pipeline] Preparing tests {module.index}/{module.total}: {module.node_id} "
-                  f"({len(specs)} scenarios; snapshot={snapshot_revision[:12]}; isolated, deferred promotion)", flush=True)
+                  f"({len(specs)} scenarios; snapshot={snapshot_revision[:12]}; "
+                  f"test_mode={'modify' if has_existing_tests else 'create'}; "
+                  "isolated, deferred promotion)", flush=True)
             future = self.executor.submit(self._generate, module, specs, agent, prompt)
             self.pending = PreparedLeafTests(module, specs, agent, future,
                                              list(completed_modules), snapshot_revision,

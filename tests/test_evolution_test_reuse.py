@@ -56,12 +56,14 @@ class EvolutionTestReuseTests(unittest.TestCase):
                     initial_template=snapshot, include_product_code=True,
                 )
                 self.assertEqual((workspace / specs[0].test_file).read_bytes(), existing.read_bytes())
+                has_existing_tests = main._current_node_has_tests(workspace, specs)
+                self.assertTrue(has_existing_tests)
                 prompt = main._test_prompt(module, requirements, [], Path("/skills"), "handoff",
-                                           specs, existing_test_files=[specs[0].test_file])
-                self.assertIn(json.dumps([specs[0].test_file]), prompt)
+                                           specs, has_existing_tests=has_existing_tests)
+                self.assertIn("Current-node tests exist: modify them", prompt)
                 self.assertIn("new behavior", prompt)
-                self.assertIn("update obsolete expectations", prompt)
                 self.assertIn("update\n        an existing mapped file in place", prompt)
+                self.assertNotIn("Existing tests for this node in the frozen workspace", prompt)
             finally:
                 for target in [workspace, snapshot]:
                     if target is not None:
@@ -71,10 +73,52 @@ class EvolutionTestReuseTests(unittest.TestCase):
     def test_missing_tests_are_generated_without_accepting_old_tests_as_oracle(self):
         module = requirement("REQ-NEW")
         prompt = main._test_prompt(module, Path("/requirements"), [], Path("/skills"), "handoff",
-                                   main._scenario_test_specs(module))
-        self.assertIn("```json\n        []", prompt)
+                                   main._scenario_test_specs(module), has_existing_tests=False)
+        self.assertIn("Current-node tests are absent: create", prompt)
         self.assertIn("Create missing", prompt)
-        self.assertIn("not as an acceptance oracle", prompt)
+        self.assertIn("not an acceptance oracle", main._existing_leaf_test_policy())
+
+    def test_other_nodes_do_not_trigger_modify_mode_or_enter_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            module = requirement("REQ-1")
+            specs = main._scenario_test_specs(module)
+            other = root / "backend/test-e2e/requirements/req_10"
+            other.mkdir(parents=True)
+            for index in range(100):
+                (other / f"unrelated_{index}.spec.js").write_text("unrelated")
+            has_existing_tests = main._current_node_has_tests(root, specs)
+            self.assertFalse(has_existing_tests)
+            prompt = main._test_prompt(module, root, [], Path("/skills"), "handoff", specs,
+                                       has_existing_tests=has_existing_tests)
+            self.assertNotIn("unrelated_", prompt)
+            self.assertNotIn("req_10", prompt)
+            self.assertIn("Current-node tests are absent: create", prompt)
+
+    def test_current_node_legacy_filename_triggers_modify_mode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            specs = main._scenario_test_specs(requirement("REQ-1"))
+            folder = (root / specs[0].test_file).parent
+            folder.mkdir(parents=True)
+            (folder / "older_filename.spec.js").write_text("old test")
+            self.assertTrue(main._current_node_has_tests(root, specs))
+
+    def test_existing_node_with_missing_scenario_uses_modify_and_fill(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            module = requirement("REQ-1")
+            module.subtree["scenarios"].append({"id": "REQ-1-SCN-2", "name": "new scenario"})
+            specs = main._scenario_test_specs(module)
+            existing = root / specs[0].test_file
+            existing.parent.mkdir(parents=True)
+            existing.write_text("old test")
+            self.assertFalse((root / specs[1].test_file).exists())
+            self.assertTrue(main._current_node_has_tests(root, specs))
+            prompt = main._test_prompt(module, root, [], Path("/skills"), "handoff", specs,
+                                       has_existing_tests=True)
+            self.assertIn("modify them", prompt)
+            self.assertIn("create only missing files", prompt)
 
 
 class MissingHistoryRegressionTests(unittest.TestCase):
