@@ -2809,6 +2809,26 @@ class WorkflowTests(unittest.TestCase):
 
 
 class PipelinedWorkflowTests(unittest.TestCase):
+    def test_evolution_skip_prevents_test_and_implementation_sessions_but_preserves_full_audit(self):
+        # Mock comparison MODEL output, not a production hard-coded selection.
+        def selected(requirements, output, modules, model, **kwargs):
+            return [main.replace(modules[-1], index=1, total=1)], True
+
+        with patch.object(main, "_github_evolution_execution_modules", side_effect=selected), \
+             patch.object(main, "_run_final_review_phase") as final_review:
+            events, error, _ = self.exercise()
+        self.assertIsNone(error)
+        final_review.assert_called_once()
+        self.assertEqual([item.node_id for item in final_review.call_args.args[2]], ["A", "B", "C"])
+        self.assertEqual([item.node_id for item in final_review.call_args.kwargs["test_modules"]], ["C"])
+        for event in events:
+            if event[0] == "run":
+                self.assertEqual(event[2], "C")
+            if event[0] == "generated":
+                self.assertEqual(event[1], "C")
+        self.assertFalse(any(event[0] == "checkpoint" and event[1] in {"implement A", "implement B"}
+                             for event in events))
+
     def exercise(self, *, late_tests=False, implementation_error=False, test_error=False,
                  gate_failures=0, request_review=False, request_review_on="A",
                  review_changes_previous=False, resume_completed=0):

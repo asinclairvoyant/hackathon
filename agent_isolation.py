@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from typing import Any
 
 DESIGN_DOCUMENT = "docs/architecture.md"
+EVOLUTION_PLAN_DOCUMENT = "docs/github-evolution-plan.json"
 IMPLEMENT_PROTECTED_INFRASTRUCTURE = (
     "backend/playwright.config.js",
     "backend/src/database/prepare_e2e.js",
@@ -39,6 +40,7 @@ def _implement_protected_path(path: str) -> bool:
     return (
         path in IMPLEMENT_PROTECTED_INFRASTRUCTURE
         or path == DESIGN_DOCUMENT
+        or path == EVOLUTION_PLAN_DOCUMENT
         or (path.startswith("docs/architecture-") and path.endswith(".md"))
         or path.startswith(("backend/test-e2e/", "requirements/", ".codex/"))
         or name in {"requirements.yaml", "requirements.yml"}
@@ -57,7 +59,7 @@ def _implement_protected_workspace_files(workspace: Path) -> set[str]:
             for path in root.rglob("*")
             if path.is_file() or path.is_symlink()
         )
-    for relative in (*IMPLEMENT_PROTECTED_INFRASTRUCTURE, DESIGN_DOCUMENT,
+    for relative in (*IMPLEMENT_PROTECTED_INFRASTRUCTURE, DESIGN_DOCUMENT, EVOLUTION_PLAN_DOCUMENT,
                      "requirements.yaml", "requirements.yml"):
         path = workspace / relative
         if path.is_file() or path.is_symlink():
