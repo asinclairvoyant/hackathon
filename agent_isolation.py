@@ -21,7 +21,7 @@ from types import SimpleNamespace
 from typing import Any
 
 DESIGN_DOCUMENT = "docs/architecture.md"
-EVOLUTION_PLAN_DOCUMENT = "docs/github-evolution-plan.json"
+EVOLUTION_PLAN_DOCUMENT = "docs/evolution-probe-plan.json"
 IMPLEMENT_PROTECTED_INFRASTRUCTURE = (
     "backend/playwright.config.js",
     "backend/src/database/prepare_e2e.js",
@@ -210,7 +210,7 @@ def _link_dependency_packages(source: Path, target: Path) -> None:
 
 def verify_linked_dependencies(workspace: Path, role: str) -> list[str]:
     """Probe the package entrypoints actually needed by this role after sandboxing."""
-    if role in {"design", "design-review"}:
+    if role in {"probe", "design", "design-review"}:
         return []
     probes = [("backend", "@playwright/test", "cli.js")]
     if role != "test":
@@ -352,6 +352,11 @@ def prepare_agent_workspace(
         product_paths = {path for path in paths if _test_snapshot_product_path(path)} if include_product_code else set()
         if include_product_code and not product_paths:
             raise RuntimeError("Test snapshot requested implementation code but contained no product files")
+    elif role == "probe":
+        # Comparison needs only the YAML inputs that the runner adds below.
+        # Do not copy application source, tests, seeds, or a dependency inventory.
+        source_dir = output_dir
+        paths = set()
     else:
         source_dir = output_dir
         paths = git_files(output_dir)
@@ -408,7 +413,7 @@ def prepare_agent_workspace(
     ignore = workspace / ".gitignore"
     ignore.write_text((ignore.read_text() if ignore.exists() else "") + "\n.runtime/\nbackend/node_modules/\nfrontend/node_modules/\n")
     for relative in ("backend/node_modules", "frontend/node_modules"):
-        if role in {"design", "design-review"} or (role == "test" and relative.startswith("frontend")):
+        if role in {"probe", "design", "design-review"} or (role == "test" and relative.startswith("frontend")):
             continue
         source = source_dir / relative
         if source.is_dir():
@@ -445,7 +450,7 @@ class IsolatedAgent:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, text=True,
             cwd=workspace, start_new_session=True,
         )
-        dependency_roots = [str((output_dir / path).resolve()) for path in ("backend/node_modules", "frontend/node_modules") if (output_dir / path).is_dir() and role not in {"test", "design", "design-review"}]
+        dependency_roots = [str((output_dir / path).resolve()) for path in ("backend/node_modules", "frontend/node_modules") if (output_dir / path).is_dir() and role not in {"probe", "test", "design", "design-review"}]
         if role == "test":
             frozen = initial_template_path(workspace)
             if frozen is None:
@@ -453,7 +458,7 @@ class IsolatedAgent:
                 raise RuntimeError("Test agent has no frozen initial template")
             dependency_roots.append(str(frozen.resolve()))
         browser_cache = Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or str(Path.home() / ".cache/ms-playwright"))
-        if role not in {"test", "design", "design-review"} and browser_cache.is_dir():
+        if role not in {"probe", "test", "design", "design-review"} and browser_cache.is_dir():
             dependency_roots.append(str(browser_cache.resolve()))
         for root in dependency_roots:
             if output_dir.resolve().is_relative_to(Path(root)) or requirements_dir.resolve().is_relative_to(Path(root)):
@@ -515,6 +520,10 @@ class IsolatedAgent:
 
     def _changed_files(self, current: dict[str, str]) -> set[str]:
         changed = {path for path in self.baseline.keys() | current.keys() if self.baseline.get(path) != current.get(path)}
+        if self.role == "probe":
+            if changed:
+                raise AgentScopeViolation("probe", sorted(changed))
+            return changed
         if self.role in {"test", "test-review", "design", "design-review"}:
             allowed = self.test_files
             def new_seed(path: str) -> bool:
@@ -562,6 +571,11 @@ class IsolatedAgent:
     def retry_unpromoted_final_review_turn(self) -> None:
         if self.role != "final-review":
             raise RuntimeError("Only final-review agents may retry an unpromoted turn")
+        self.pending_snapshot = None
+
+    def retry_unpromoted_probe_turn(self) -> None:
+        if self.role != "probe":
+            raise RuntimeError("Only probe agents may discard a read-only comparison turn")
         self.pending_snapshot = None
 
     def retry_unpromoted_design_turn(self) -> None:

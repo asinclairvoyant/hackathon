@@ -2809,7 +2809,7 @@ class WorkflowTests(unittest.TestCase):
 
 
 class PipelinedWorkflowTests(unittest.TestCase):
-    def test_evolution_skip_prevents_test_and_implementation_sessions_but_preserves_full_audit(self):
+    def test_evolution_skip_prevents_test_implementation_and_unrestricted_final_repair(self):
         # Mock comparison MODEL output, not a production hard-coded selection.
         def selected(requirements, output, modules, model, **kwargs):
             return [main.replace(modules[-1], index=1, total=1)], True
@@ -2818,9 +2818,7 @@ class PipelinedWorkflowTests(unittest.TestCase):
              patch.object(main, "_run_final_review_phase") as final_review:
             events, error, _ = self.exercise()
         self.assertIsNone(error)
-        final_review.assert_called_once()
-        self.assertEqual([item.node_id for item in final_review.call_args.args[2]], ["A", "B", "C"])
-        self.assertEqual([item.node_id for item in final_review.call_args.kwargs["test_modules"]], ["C"])
+        final_review.assert_not_called()
         for event in events:
             if event[0] == "run":
                 self.assertEqual(event[2], "C")

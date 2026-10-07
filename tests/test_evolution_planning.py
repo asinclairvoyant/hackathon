@@ -10,7 +10,10 @@ import tempfile
 import unittest
 
 import main
-from agent_isolation import IsolatedAgent, _implement_protected_path, _implement_protected_workspace_files
+from agent_isolation import (
+    IsolatedAgent, prepare_agent_workspace, verify_linked_dependencies,
+    _implement_protected_path, _implement_protected_workspace_files,
+)
 from test_evolution_test_reuse import requirement, commit_baseline
 
 
@@ -103,9 +106,10 @@ class AgentEvolutionPlanTests(unittest.TestCase):
         baseline = baseline_dir / "requirements.yaml"
         hashes = main._evolution_input_hashes(latest_dir, baseline)
         # This is mocked MODEL output. The production runner has no such list.
-        plan = {"version": 1, **hashes, "decisions": [
+        plan = {"version": 2, "decision_source": "probe", **hashes, "decisions": [
             {"node_id": node, "baseline_node_id": None if node == "D" else node,
-             "status": status, "reason": "Compared old and latest contracts for this fixture"}
+             "baseline_present": True, "status": status,
+             "reason": "Compared old and latest contracts for this fixture"}
             for node, status in [("A", "unchanged"), ("B", "modified"), ("C", "uncertain"), ("D", "new")]]}
         return latest_dir, baseline, modules, hashes, plan
 
@@ -149,7 +153,7 @@ class AgentEvolutionPlanTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     main._validate_evolution_plan(target, modules, baseline, hashes)
 
-    def test_fresh_comparison_reads_both_files_in_private_workspace_and_commits_only_plan(self):
+    def test_probe_reads_both_files_and_returns_one_read_only_decision_per_node(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             latest, baseline, modules, hashes, plan = self.fixture(root)
@@ -158,33 +162,32 @@ class AgentEvolutionPlanTests(unittest.TestCase):
             (output / "app.js").write_text("inherited")
             commit_baseline(output)
             events = []
+            probed_nodes = []
 
             class ModelStub:
                 def __init__(self, workspace, target, _, role, allowed, model, instructions):
                     self.workspace, self.target = workspace, target
                     self.process = SimpleNamespace(poll=lambda: None)
-                    self.scope = SimpleNamespace(role=role, test_files=allowed, baseline={})
+                    self.baseline, self.pending_snapshot = {}, None
+                    if role != "probe" or allowed != set():
+                        raise AssertionError("Probe must have its own read-only role")
                     events.append((workspace / "requirements.yaml").read_bytes())
                     events.append((workspace / "baseline-requirements.yaml").read_bytes())
                     self.assertions(instructions)
 
                 def assertions(self, instructions):
-                    if "YOU must compare both trees" not in instructions:
+                    if "READ-ONLY probe agent" not in instructions:
                         raise AssertionError("Missing runtime-agent comparison instruction")
 
                 def run(self, prompt, sync=False):
                     self.prompt = prompt
-                    target = self.workspace / main.EVOLUTION_PLAN_PATH
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_text(json.dumps(plan))
-                    return SimpleNamespace(error=None)
+                    decision = next(item for item in plan["decisions"] if prompt.startswith("Probe node " + item["node_id"] + "."))
+                    probed_nodes.append(decision["node_id"])
+                    self.pending_snapshot = self.baseline
+                    return SimpleNamespace(error=None, final_response=json.dumps(decision))
 
-                def sync_changes(self):
-                    changed = IsolatedAgent._changed_files(self.scope, {main.EVOLUTION_PLAN_PATH: "hash"})
-                    for path in changed:
-                        target = self.target / path
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(self.workspace / path, target)
+                def retry_unpromoted_probe_turn(self):
+                    self.pending_snapshot = None
 
                 def close(self):
                     shutil.rmtree(self.workspace)
@@ -193,11 +196,152 @@ class AgentEvolutionPlanTests(unittest.TestCase):
                  patch.object(main, "IsolatedAgent", ModelStub):
                 selected, _ = main._github_evolution_execution_modules(latest, output, modules, None)
             self.assertEqual(events, [(latest / "requirements.yaml").read_bytes(), baseline.read_bytes()])
+            self.assertEqual(probed_nodes, ["A", "B", "C", "D"])
             self.assertEqual([item.node_id for item in selected], ["B", "C", "D"])
             self.assertTrue((output / main.EVOLUTION_PLAN_PATH).is_file())
             self.assertFalse((output / "baseline-requirements.yaml").exists())
             self.assertFalse((output / "requirements.yaml").exists())
             self.assertEqual((output / "app.js").read_text(), "inherited")
+
+    def test_sheet_probe_reports_missing_initial_document_once_and_keeps_all_nodes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            latest, _, modules, _, _ = self.fixture(root)
+            payload = json.loads((latest / "requirements.yaml").read_text())
+            payload["name"] = "Evolution Requirements for an Online Spreadsheet Data Workspace"
+            (latest / "requirements.yaml").write_text(json.dumps(payload))
+            output = root / "project"
+            output.mkdir()
+            (output / "app.js").write_text("inherited Sheet")
+            commit_baseline(output)
+            turns = []
+
+            class SheetProbe:
+                def __init__(self, workspace, target, _, role, allowed, model, instructions):
+                    if role != "probe" or (workspace / "baseline-requirements.yaml").exists():
+                        raise AssertionError("Sheet must not receive a baseline document")
+                    if (workspace / "app.js").exists():
+                        raise AssertionError("Probe does not need product code")
+                    self.workspace = workspace
+                    self.process = SimpleNamespace(poll=lambda: None)
+                    self.baseline, self.pending_snapshot = {}, None
+
+                def run(self, prompt, sync=False):
+                    turns.append(prompt)
+                    self.pending_snapshot = self.baseline
+                    return SimpleNamespace(error=None, final_response=json.dumps({
+                        "node_id": modules[0].node_id, "baseline_present": False,
+                        "baseline_node_id": None, "status": "no_baseline",
+                        "reason": "Checked: baseline-requirements.yaml does not exist",
+                    }))
+
+                def retry_unpromoted_probe_turn(self):
+                    self.pending_snapshot = None
+
+                def close(self):
+                    shutil.rmtree(self.workspace)
+
+            with patch.object(main, "IsolatedAgent", SheetProbe):
+                selected, _ = main._github_evolution_execution_modules(latest, output, modules, None)
+            self.assertEqual(len(turns), 1)
+            self.assertEqual([item.node_id for item in selected], [item.node_id for item in modules])
+            self.assertIsNone(main._probe_test_directories(output))
+            plan = json.loads((output / main.EVOLUTION_PLAN_PATH).read_text())
+            self.assertEqual(plan["baseline_sha256"], None)
+            self.assertEqual({item["status"] for item in plan["decisions"]}, {"no_baseline"})
+
+    def test_skipped_nodes_are_not_reintroduced_by_initialized_global_regression(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _, _, modules, _, plan = self.fixture(root)
+            project = root / "project"
+            target = project / main.EVOLUTION_PLAN_PATH
+            target.parent.mkdir(parents=True)
+            target.write_text(json.dumps(plan))
+            policy = project / main.REGRESSION_POLICY_PATH
+            policy.parent.mkdir(parents=True)
+            policy.write_text(json.dumps({"version": 1, "initial_git_history_available": False,
+                                          "git_history_at_setup": "initialized"}))
+            for module in modules[:3]:
+                write_spec(project, main._scenario_test_specs(module)[0].test_file)
+            skipped_path = main._scenario_test_specs(modules[0])[0].test_file
+            current = main.replace(modules[1], index=1, total=3)
+            calls = []
+            with patch.object(main, "_working_product_changes", return_value={"app.js"}), \
+                 patch.object(main, "_run_scenario_tests", side_effect=lambda _, specs: (
+                     calls.extend(spec.test_file for spec in specs) or True, "passed")):
+                passed, _ = main._run_requirement_gates(project, current, [],
+                    main._scenario_test_specs(current), "head", {})
+            self.assertTrue(passed)
+            self.assertNotIn(skipped_path, calls)
+            self.assertEqual(set(calls), {main._scenario_test_specs(module)[0].test_file for module in modules[1:3]})
+
+    def test_probe_workspace_has_no_source_tests_seeds_or_node_dependencies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output, requirements = root / "project", root / "requirements"
+            output.mkdir()
+            requirements.mkdir()
+            for relative in ["backend/src/app.js", "frontend/src/App.tsx",
+                             "backend/test-e2e/requirements/req_1/old.spec.js",
+                             "backend/test-e2e/seeds/old.json"]:
+                write_spec(output, relative)
+            commit_baseline(output)
+            workspace = prepare_agent_workspace(output, requirements, "probe", set())
+            try:
+                self.assertFalse((workspace / "backend").exists())
+                self.assertFalse((workspace / "frontend").exists())
+                self.assertEqual(verify_linked_dependencies(workspace, "probe"), [])
+            finally:
+                shutil.rmtree(workspace)
+
+    def test_probe_role_rejects_all_edits_even_if_a_path_was_accidentally_allowed(self):
+        scope = SimpleNamespace(role="probe", baseline={"requirements.yaml": "old"},
+                                test_files={"requirements.yaml"})
+        with self.assertRaises(RuntimeError):
+            IsolatedAgent._changed_files(scope, {"requirements.yaml": "new"})
+        with self.assertRaises(RuntimeError):
+            IsolatedAgent._changed_files(scope, {"requirements.yaml": "old", "new.spec.js": "test"})
+
+    def test_probe_presence_mismatch_cannot_skip_a_node(self):
+        decision = {"node_id": "A", "baseline_present": False, "baseline_node_id": "A",
+                    "status": "unchanged", "reason": "Pretends baseline is unavailable"}
+        with self.assertRaises(RuntimeError):
+            main._validate_probe_decision(decision, "A", {"A"})
+        with self.assertRaises(RuntimeError):
+            main._validate_probe_decision(decision, "A", None)
+
+    def test_all_unchanged_nodes_do_not_start_design_dependencies_tests_or_final_repair(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = root / "app.js"
+            original.write_text("unchanged application")
+            with patch.object(main, "_prepare_checkpoint_repo"), \
+                 patch.object(main, "_github_evolution_execution_modules", return_value=([], True)), \
+                 patch.object(main, "_run_design_phase") as design, \
+                 patch.object(main, "_ensure_dependencies") as dependencies, \
+                 patch.object(main, "_ensure_playwright_browser") as browser, \
+                 patch.object(main, "LeafTestPipeline") as tests, \
+                 patch.object(main, "_run_final_review_phase") as final_review:
+                main.implement_modules(root, root, [requirement("UNCHANGED")], root)
+            for check in [design, dependencies, browser, tests, final_review]:
+                check.assert_not_called()
+            self.assertEqual(original.read_text(), "unchanged application")
+
+    def test_direct_final_review_cannot_bring_skipped_nodes_back(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            latest, _, modules, _, plan = self.fixture(root)
+            target = root / main.EVOLUTION_PLAN_PATH
+            target.parent.mkdir(parents=True)
+            target.write_text(json.dumps(plan))
+            with patch.object(main, "IsolatedAgent") as agent, \
+                 patch.object(main, "_run_scenario_tests") as tests, \
+                 patch.object(main, "prepare_agent_workspace") as workspace:
+                main._run_final_review_phase(latest, root, modules, root, None)
+            agent.assert_not_called()
+            tests.assert_not_called()
+            workspace.assert_not_called()
 
     def test_resume_without_original_plan_stops_before_paid_agent(self):
         with tempfile.TemporaryDirectory() as directory:
