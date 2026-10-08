@@ -36,6 +36,14 @@ appears once as common context before both leaves. New leaves receive only their
 latest YAML; missing numbered ancestor folders and referenced dependency contracts are recovered
 by exact ID from the initial-round YAML. Explicit empty dependency declarations remain empty.
 
+Before design or tests, one read-only probe turn compares all current leaves with the initial-round
+YAML, including their ancestor/dependency constraints and scenarios. It returns one combined JSON
+result with a status for every leaf (without reasons) and `skipped_node_ids` containing exactly the unchanged
+leaves. The runner validates complete coverage and consistency, saves the plan, and continues with
+the remaining leaves in dependency order. A malformed result gets one correction turn for the
+complete result. With no initial-round document, the skip list is empty. Resume reuses a validated
+plan whose input hashes still match, including existing version-2 plans from earlier runs.
+
 Before the first remaining leaf, ONE persistent design session designs the probe-selected nodes
 in dependency order, one node per turn, skipping unchanged nodes. The design agent receives byte-for-byte copies of the current
 `requirements.yaml` and available initial-round YAML in its private workspace and reads them with

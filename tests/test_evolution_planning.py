@@ -107,10 +107,9 @@ class AgentEvolutionPlanTests(unittest.TestCase):
         baseline = baseline_dir / "requirements.yaml"
         hashes = main._evolution_input_hashes(latest_dir, baseline)
         # This is mocked MODEL output. The production runner has no such list.
-        plan = {"version": 2, "decision_source": "probe", **hashes, "decisions": [
+        plan = {"version": 2, "decision_source": "probe", **hashes, "skipped_node_ids": ["A"], "decisions": [
             {"node_id": node, "baseline_node_id": None if node == "D" else node,
-             "baseline_present": True, "status": status,
-             "reason": "Compared old and latest contracts for this fixture"}
+             "baseline_present": True, "status": status}
             for node, status in [("A", "unchanged"), ("B", "modified"), ("C", "uncertain"), ("D", "new")]]}
         return latest_dir, baseline, modules, hashes, plan
 
@@ -143,9 +142,14 @@ class AgentEvolutionPlanTests(unittest.TestCase):
                 lambda value: value["decisions"].pop(),
                 lambda value: value["decisions"].append(value["decisions"][0]),
                 lambda value: value["decisions"][0].update(node_id="UNKNOWN"),
-                lambda value: value["decisions"][0].update(reason=""),
+                lambda value: value["decisions"][0].update(status="invalid"),
                 lambda value: value["decisions"][3].update(status="unchanged", baseline_node_id="D"),
                 lambda value: value["decisions"][0].update(baseline_node_id="B"),
+                lambda value: value.update(skipped_node_ids=["B"]),
+                lambda value: value.update(skipped_node_ids=["A", "A"]),
+                lambda value: value.update(skipped_node_ids="A"),
+                lambda value: value.update(skipped_node_ids=[{}]),
+                lambda value: value.update(skipped_node_ids=[]),
             ]
             for mutate in mutations:
                 changed = json.loads(json.dumps(plan))
@@ -154,7 +158,81 @@ class AgentEvolutionPlanTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     main._validate_evolution_plan(target, modules, baseline, hashes)
 
-    def test_probe_reads_both_files_and_returns_one_read_only_decision_per_node(self):
+    def test_existing_plan_without_explicit_skip_list_can_resume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            latest, baseline, modules, hashes, plan = self.fixture(root)
+            del plan["skipped_node_ids"]
+            output = root / "project"
+            target = output / main.EVOLUTION_PLAN_PATH
+            target.parent.mkdir(parents=True)
+            target.write_text(json.dumps(plan))
+            with patch.object(main, "_initial_baseline_requirements", return_value=baseline), \
+                 patch.object(main, "IsolatedAgent") as agent:
+                selected, _ = main._evolution_execution_modules(latest, output, modules, None, resume_completed=1)
+            agent.assert_not_called()
+            self.assertEqual([module.node_id for module in selected], ["B", "C", "D"])
+
+    def test_unified_probe_requires_explicit_skip_list(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, _, modules, _, plan = self.fixture(Path(directory))
+            del plan["skipped_node_ids"]
+            with self.assertRaisesRegex(RuntimeError, "skipped_node_ids"):
+                main._validate_probe_result(plan, modules, {"A", "B", "C"})
+
+    def test_incomplete_unified_probe_gets_one_complete_correction_before_scheduling(self):
+        for repaired in [True, False]:
+            with self.subTest(repaired=repaired), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                latest, baseline, modules, hashes, plan = self.fixture(root)
+                output = root / "project"
+                output.mkdir()
+                (output / "app.js").write_text("inherited")
+                commit_baseline(output)
+                prompts, retries, closed = [], [], []
+                incomplete = {"skipped_node_ids": ["A"], "decisions": plan["decisions"][:-1]}
+                complete = {"skipped_node_ids": ["A"], "decisions": plan["decisions"]}
+                case = self
+
+                class Probe:
+                    def __init__(self, workspace, *args):
+                        self.workspace = workspace
+                        self.process = SimpleNamespace(poll=lambda: None)
+                        self.baseline, self.pending_snapshot = {}, None
+
+                    def run(self, prompt, sync=False):
+                        case.assertFalse((output / main.EVOLUTION_PLAN_PATH).exists())
+                        prompts.append(prompt)
+                        self.pending_snapshot = self.baseline
+                        response = complete if repaired and len(prompts) == 2 else incomplete
+                        return SimpleNamespace(error=None, final_response=json.dumps(response))
+
+                    def retry_unpromoted_probe_turn(self):
+                        retries.append(True)
+                        self.pending_snapshot = None
+
+                    def close(self):
+                        closed.append(True)
+                        shutil.rmtree(self.workspace)
+
+                with patch.object(main, "_initial_baseline_requirements", return_value=baseline), \
+                     patch.object(main, "IsolatedAgent", Probe):
+                    if repaired:
+                        selected, _ = main._evolution_execution_modules(latest, output, modules, None)
+                        self.assertEqual([module.node_id for module in selected], ["B", "C", "D"])
+                        saved = json.loads((output / main.EVOLUTION_PLAN_PATH).read_text())
+                        self.assertEqual(saved["decisions"], plan["decisions"])
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "Incomplete probe plan"):
+                            main._evolution_execution_modules(latest, output, modules, None)
+                        self.assertFalse((output / main.EVOLUTION_PLAN_PATH).exists())
+                self.assertEqual(len(prompts), 2)
+                self.assertIn(prompts[0], prompts[1])
+                self.assertIn("ALL listed nodes", prompts[1])
+                self.assertEqual(len(retries), 2 if repaired else 1)
+                self.assertEqual(closed, [True])
+
+    def test_probe_reads_both_files_and_returns_all_decisions_in_one_turn(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             latest, baseline, modules, hashes, plan = self.fixture(root)
@@ -163,7 +241,7 @@ class AgentEvolutionPlanTests(unittest.TestCase):
             (output / "app.js").write_text("inherited")
             commit_baseline(output)
             events = []
-            probed_nodes = []
+            prompts = []
 
             class ModelStub:
                 def __init__(self, workspace, target, _, role, allowed, model, instructions):
@@ -181,11 +259,10 @@ class AgentEvolutionPlanTests(unittest.TestCase):
                         raise AssertionError("Missing runtime-agent comparison instruction")
 
                 def run(self, prompt, sync=False):
-                    self.prompt = prompt
-                    decision = next(item for item in plan["decisions"] if prompt.startswith("Probe node " + item["node_id"] + "."))
-                    probed_nodes.append(decision["node_id"])
+                    prompts.append(prompt)
                     self.pending_snapshot = self.baseline
-                    return SimpleNamespace(error=None, final_response=json.dumps(decision))
+                    return SimpleNamespace(error=None, final_response=json.dumps({
+                        "skipped_node_ids": plan["skipped_node_ids"], "decisions": plan["decisions"]}))
 
                 def retry_unpromoted_probe_turn(self):
                     self.pending_snapshot = None
@@ -197,9 +274,13 @@ class AgentEvolutionPlanTests(unittest.TestCase):
                  patch.object(main, "IsolatedAgent", ModelStub):
                 selected, _ = main._evolution_execution_modules(latest, output, modules, None)
             self.assertEqual(events, [(latest / "requirements.yaml").read_bytes(), baseline.read_bytes()])
-            self.assertEqual(probed_nodes, ["A", "B", "C", "D"])
+            self.assertEqual(len(prompts), 1)
+            self.assertEqual(json.loads(prompts[0].splitlines()[-1]),
+                             [{"node_id": module.node_id, "name": module.name} for module in modules])
             self.assertEqual([item.node_id for item in selected], ["B", "C", "D"])
             self.assertTrue((output / main.EVOLUTION_PLAN_PATH).is_file())
+            saved = json.loads((output / main.EVOLUTION_PLAN_PATH).read_text())
+            self.assertEqual(saved["skipped_node_ids"], ["A"])
             self.assertFalse((output / "baseline-requirements.yaml").exists())
             self.assertFalse((output / "requirements.yaml").exists())
             self.assertEqual((output / "app.js").read_text(), "inherited")
@@ -231,9 +312,10 @@ class AgentEvolutionPlanTests(unittest.TestCase):
                     turns.append(prompt)
                     self.pending_snapshot = self.baseline
                     return SimpleNamespace(error=None, final_response=json.dumps({
-                        "node_id": modules[0].node_id, "baseline_present": False,
-                        "baseline_node_id": None, "status": "no_baseline",
-                        "reason": "Checked: baseline-requirements.yaml does not exist",
+                        "skipped_node_ids": [], "decisions": [
+                            {"node_id": module.node_id, "baseline_present": False,
+                             "baseline_node_id": None, "status": "no_baseline"}
+                            for module in modules],
                     }))
 
                 def retry_unpromoted_probe_turn(self):

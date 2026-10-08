@@ -202,7 +202,7 @@ class EvolutionUpdateTests(unittest.TestCase):
             self.assertIn("Current-node tests are absent: create", prompt)
             self.assertNotIn("Previous ancestors", prompt)
 
-    def test_sheet_probe_receives_the_initial_document_for_every_evolution_node(self):
+    def test_sheet_probe_compares_every_evolution_node_in_one_turn(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             old = main.load_root_modules(SOURCE / "baseline-requirements/sheet")
@@ -225,12 +225,12 @@ class EvolutionUpdateTests(unittest.TestCase):
                     case.assertFalse((workspace / "app.js").exists())
 
                 def run(self, prompt, sync=False):
-                    node = prompt.split("Probe node ", 1)[1].split(".", 1)[0]
-                    calls.append(node)
+                    calls.append(prompt)
                     self.pending_snapshot = self.baseline
                     return SimpleNamespace(error=None, final_response=json.dumps({
-                        "node_id": node, "baseline_present": True, "baseline_node_id": node,
-                        "status": "modified", "reason": "Compared this fixture's two contracts",
+                        "skipped_node_ids": [], "decisions": [
+                            {"node_id": module.node_id, "baseline_present": True,
+                             "baseline_node_id": module.node_id, "status": "modified"} for module in modules],
                     }))
 
                 def retry_unpromoted_probe_turn(self):
@@ -241,7 +241,9 @@ class EvolutionUpdateTests(unittest.TestCase):
 
             with patch.object(main, "IsolatedAgent", Probe):
                 selected, _ = main._evolution_execution_modules(req, output, modules, None)
-            self.assertEqual(calls, [module.node_id for module in modules])
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(json.loads(calls[0].splitlines()[-1]),
+                             [{"node_id": module.node_id, "name": module.name} for module in modules])
             self.assertEqual(len(selected), 10)
             self.assertIsNone(main._probe_test_directories(output))
             plan = json.loads((output / main.EVOLUTION_PLAN_PATH).read_text())
