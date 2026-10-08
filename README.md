@@ -29,6 +29,13 @@ prerequisite nodes. Ancestor and prerequisite records omit `scenarios` and `chil
 completed leaves are not included. At session start the runner provides a Git handoff and requires
 the model to inspect its local Git status/log. Test-agent handoffs stop at their allowed snapshot.
 
+Test and implementation prompts compare the same-ID initial-round leaf with the latest leaf.
+When ancestor/dependency context differs, they show old context, old leaf, new context, and new
+leaf in that order. Identical context, or missing latest context inherited from the initial round,
+appears once as common context before both leaves. New leaves receive only their context and
+latest YAML; missing numbered ancestor folders and referenced dependency contracts are recovered
+by exact ID from the initial-round YAML. Explicit empty dependency declarations remain empty.
+
 Before the first remaining leaf, ONE persistent design session designs the probe-selected nodes
 in dependency order, one node per turn, skipping unchanged nodes. The design agent receives byte-for-byte copies of the current
 `requirements.yaml` and available initial-round YAML in its private workspace and reads them with
@@ -53,6 +60,16 @@ then reviews all target documents together. Node designs are
 read-only to later agents and remain visible in test snapshots, including older revisions that
 predate their commits. Requirement YAML takes precedence over design choices; test agents may use
 designs to understand structure, never as an acceptance oracle.
+
+After the selected leaves finish, final review performs one combined audit of the probe-selected
+nodes and their scenarios, rather than one audit per top-level requirement. Unchanged probe nodes
+remain context and do not cause the entire final review to be skipped. The reviewer retains global
+product-code and scenario-test editing access for shared implementations; its prompts limit audit
+and repairs to the listed target behaviors and require preserving unrelated contracts. It reads
+the full current YAML selectively. A complete audit with no issues ends without repairs; otherwise
+repairs run in the same session, must pass the probe-filtered scenario gate, and are committed only
+after the passing gate. `--final-review-only` uses the same target selection. Without a probe plan,
+the supplied current leaves are reviewed together.
 
 Every agent runs in a private workspace under an inherited Linux Landlock filesystem allowlist.
 Test agents can inspect a sanitized, read-only application snapshot at `.runtime/template`,

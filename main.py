@@ -1127,7 +1127,6 @@ def _module_prompt(
     git_handoff: str,
     test_specs: list[ScenarioTestSpec],
 ) -> str:
-    context_yaml, current_yaml = _requirements_yaml(module, completed_modules)
     test_command = _playwright_command_text(test_specs)
     tests_yaml = yaml.safe_dump(
         [
@@ -1151,17 +1150,7 @@ def _module_prompt(
         {git_handoff}
         ```
 
-        Ancestors and transitive prerequisite nodes (scenarios and children removed):
-        ```yaml
-        {context_yaml}
-        ```
-
-        {_previous_node_requirement(module, requirements_dir)}
-
-        New node requirement (latest node YAML, including all scenarios):
-        ```yaml
-        {current_yaml}
-        ```
+        {_node_requirement_prompt(module, requirements_dir)}
 
         Read this node's implementation design at {_node_design_document(module)} when present,
         together with existing overall architecture guidance. Use the simplest compatible plan.
@@ -1217,7 +1206,6 @@ def _test_prompt(
     implementation_snapshot: bool = False,
     has_existing_tests: bool | None = None,
 ) -> str:
-    context_yaml, current_yaml = _requirements_yaml(module, completed_modules)
     discovery_command = _playwright_list_command_text(test_specs)
     mappings = [
         {
@@ -1273,17 +1261,7 @@ def _test_prompt(
         {git_handoff}
         ```
 
-        Ancestors and transitive prerequisite nodes (scenarios and children removed):
-        ```yaml
-        {context_yaml}
-        ```
-
-        {_previous_node_requirement(module, requirements_dir)}
-
-        New node requirement (latest YAML content; test this leaf only):
-        ```yaml
-        {current_yaml}
-        ```
+        {_node_requirement_prompt(module, requirements_dir)}
 
         Read this node's implementation design at {_node_design_document(module)} when present.
         Use it as architecture context; derive acceptance expectations from the YAML.
@@ -3219,26 +3197,33 @@ def _final_review_instructions(skills_dir: Path) -> str:
         entire application, all generated tests and fixtures, Git history, earlier designs,
         and the complete original YAML for THIS stage at ./requirements.yaml. The YAML is
         authoritative; read it selectively with tools instead of dumping it all at once.
-        Audit the stage one top-level requirement at a time, in consecutive turns of this SAME
-        session. The runner names only the current top-level ID; discover its complete subtree
-        yourself from requirements.yaml. Do not infer audit scope from the latest Git commit or
-        focus only on the last leaf. Every audit turn is strictly read-only; no repairs or commits
-        may begin until ALL top-level requirements have been audited and logged.
+        Perform ONE unified audit of the exact target nodes listed by the runner, selected by
+        probe as requiring modification or addition (including unresolved decisions retained for
+        execution). Do not split the audit into top-level requirements or separate node turns.
+        Do not infer scope from the latest commit or audit only the last leaf. Read each listed
+        node's YAML and relevant ancestor/dependency constraints with bounded tool queries.
+        Nodes probe retained as unchanged are background context, not additional audit targets.
+        Your initial audit is read-only; report all target nodes together before repairs begin.
 
-        For each top-level requirement, inspect its own requirements and all nested non-leaf
-        constraints, every leaf, and every scenario. Compare observable UI/API behavior,
+        For each listed target, inspect its requirements, inherited constraints, and every
+        scenario. Compare observable UI/API behavior,
         permissions, persistence, negative paths, and cross-node contracts with implementation
         and acceptance tests. A passing test or a code symbol alone is not proof that the YAML
         is satisfied. Use bounded YAML queries and inspect relevant code/tests selectively.
         If a scenario has no explicit ID, refer to it as <node-id>-SCN-<1-based index>.
-        End each audit turn with one plain-text line per node and scenario, in this format:
+        Return one combined audit report with one plain-text line per TARGET node and its scenario:
         NODE_CHECK: <ID> | PASS/ISSUE/UNVERIFIED | <brief concrete evidence>
         SCENARIO_CHECK: <ID> | PASS/ISSUE/UNVERIFIED | <brief concrete evidence>
         Then put exactly one final verdict line: FINAL_REVIEW_AUDIT: NO_ISSUES or
         FINAL_REVIEW_AUDIT: ISSUES_FOUND. The runner checks complete coverage against the
-        original YAML. If any item cannot be verified, mark it UNVERIFIED and use ISSUES_FOUND;
-        never claim NO_ISSUES after a partial audit. Only when EVERY top-level audit says
-        NO_ISSUES does the runner skip repair, tests, and commit.
+        selected node/scenario list. Do not add NODE_CHECK/SCENARIO_CHECK lines for unchanged or
+        unrelated nodes. If any target item cannot be verified, mark it UNVERIFIED and use
+        ISSUES_FOUND; never claim NO_ISSUES after a partial audit. A complete combined NO_ISSUES
+        report lets the runner skip repair, tests, and commit.
+        You retain global product-code and scenario-test editing permissions: shared files may
+        serve multiple nodes, so there is no per-node file allowlist. Use that access only to fix
+        the listed targets and their necessary interactions. Do not independently audit or repair
+        unchanged/unrelated node behaviors; preserve their existing contracts.
         In later turns, you may repair implementation and ADD acceptance test
         cases inside the existing one-file-per-scenario .spec.js files. Avoid changing any
         existing test except when it is truly necessary to correct a concrete conflict with
@@ -3253,7 +3238,7 @@ def _final_review_instructions(skills_dir: Path) -> str:
         runner/Playwright infrastructure, skills, or other files outside product code and
         scenario tests. The template scaffold and public libraries need not all be used.
 
-        Do not commit until the runner says its full current-stage test gate passed. The runner
+        Do not commit until the runner says its selected-target test gate passed. The runner
         uses each scenario test's declared JSON seed. After authorization, make exactly one
         Git commit, changing no files during the commit turn. Read the checkpoint skill at
         {skills_dir / 'arcbench-checkpoint' / 'SKILL.md'}; use its commit command when files
@@ -3309,37 +3294,28 @@ def _final_review_test_specs(
     return _global_regression_specs(output_dir, modules)
 
 
-def _final_review_scopes(requirements_dir: Path) -> list[FinalReviewScope]:
-    payload = yaml.safe_load((requirements_dir / "requirements.yaml").read_text(encoding="utf-8"))
-    if not isinstance(payload, dict) or not isinstance(payload.get("children"), list):
-        raise RuntimeError("Final-review requires a ROOT YAML tree with top-level children")
-    scopes: list[FinalReviewScope] = []
-    for top in payload["children"]:
-        if not isinstance(top, dict):
-            raise RuntimeError("Final-review top-level requirement must be a mapping")
-        node_ids: list[str] = []
-        scenario_ids: list[str] = []
+def _final_review_modules(
+    output_dir: Path, modules: list[RequirementModule],
+) -> list[RequirementModule]:
+    plan_path = output_dir / EVOLUTION_PLAN_PATH
+    if not plan_path.is_file():
+        return modules
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    if plan.get("version") != 2 or plan.get("decision_source") != "probe":
+        raise RuntimeError("Final-review requires a validated probe plan")
+    decisions = {item["node_id"]: item for item in plan["decisions"]}
+    missing = [module.node_id for module in modules if module.node_id not in decisions]
+    if missing:
+        raise RuntimeError(f"Final-review probe plan is missing nodes: {missing}")
+    return [module for module in modules if decisions[module.node_id]["status"] != "unchanged"]
 
-        def visit(node: dict[str, Any]) -> None:
-            node_id = str(node.get("id") or node.get("req_id") or "").strip()
-            if not node_id:
-                raise RuntimeError("Final-review requirement node has no ID")
-            node_ids.append(node_id)
-            if isinstance(node.get("scenarios"), list) and node["scenarios"]:
-                synthetic = RequirementModule(0, 0, node_id, node_id, node)
-                scenario_ids.extend(spec.scenario_id for spec in _scenario_test_specs(synthetic))
-            for child in node.get("children") or []:
-                if not isinstance(child, dict):
-                    raise RuntimeError(f"Final-review child of {node_id} must be a mapping")
-                visit(child)
 
-        visit(top)
-        if len(node_ids) != len(set(node_ids)) or len(scenario_ids) != len(set(scenario_ids)):
-            raise RuntimeError(f"Duplicate node or scenario IDs under {node_ids[0]}")
-        scopes.append(FinalReviewScope(node_ids[0], tuple(node_ids), tuple(scenario_ids)))
-    if not scopes:
-        raise RuntimeError("Final-review found no top-level requirements")
-    return scopes
+def _final_review_scope(modules: list[RequirementModule]) -> FinalReviewScope:
+    node_ids = tuple(module.node_id for module in modules)
+    scenario_ids = tuple(spec.scenario_id for module in modules for spec in _scenario_test_specs(module))
+    if len(node_ids) != len(set(node_ids)) or len(scenario_ids) != len(set(scenario_ids)):
+        raise RuntimeError("Duplicate target node/scenario IDs in final-review")
+    return FinalReviewScope("selected nodes", node_ids, scenario_ids)
 
 
 def _validate_final_review_audit(response: str, scope: FinalReviewScope) -> str:
@@ -3390,15 +3366,16 @@ def _run_final_review_phase(
     """Best-effort final audit; errors are logged but never block official evaluation."""
     if not modules:
         return
-    if _probe_test_directories(output_dir) is not None:
-        print("[codex][final-review] SKIPPED: retained probe nodes are outside the repair/test scope", flush=True)
-        return
-    print(f"[codex][final-review] START leaves={len(modules)}", flush=True)
     reviewer: IsolatedAgent | None = None
     try:
-        gate_modules = modules if test_modules is None else test_modules
+        modules = _final_review_modules(output_dir, modules)
+        if not modules:
+            print("[codex][final-review] SKIPPED: no probe-selected target nodes", flush=True)
+            return
+        gate_modules = modules if test_modules is None else _final_review_modules(output_dir, test_modules)
         specs = _final_review_test_specs(output_dir, gate_modules)
-        scopes = _final_review_scopes(requirements_dir)
+        scope = _final_review_scope(modules)
+        print(f"[codex][final-review] START targets={list(scope.node_ids)} unified_audit=true", flush=True)
         workspace = prepare_agent_workspace(output_dir, requirements_dir, "final-review", set())
         source_yaml = requirements_dir / "requirements.yaml"
         if not source_yaml.is_file():
@@ -3413,77 +3390,66 @@ def _run_final_review_phase(
             workspace, output_dir, requirements_dir, "final-review", set(), model,
             _final_review_instructions(workspace / ".codex" / "skills"),
         )
-        audit_reports: list[str] = []
-        has_issues = False
-        incomplete_scopes: list[str] = []
-        for number, scope in enumerate(scopes, start=1):
-            print(f"[codex][final-review][audit-start] scope={scope.root_id} "
-                  f"part={number}/{len(scopes)} nodes={len(scope.node_ids)} "
-                  f"scenarios={len(scope.scenario_ids)}", flush=True)
-            prompt = (
-                f"Read-only audit {number}/{len(scopes)}: strictly check whether the current "
-                f"implementation completely satisfies {scope.root_id}, including its own "
-                f"requirements, every nested non-leaf requirement, every leaf and scenario. "
-                f"This subtree has {len(scope.node_ids)} requirement nodes and "
-                f"{len(scope.scenario_ids)} scenarios; verify your enumeration matches. "
-                "Selectively read that subtree from ./requirements.yaml and relevant code, "
-                "tests and seeds yourself; do not edit or commit. Check negative cases, "
-                "authorization, persistence, UI/API reachability and dependencies, not just "
-                "happy paths. Give a brief evidence-based NODE_CHECK for every node and "
-                "SCENARIO_CHECK for every scenario, then the required final verdict. "
-                "If anything remains unverified, mark it UNVERIFIED rather than guessing."
-            )
-            for audit_attempt in (1, 2):
-                audit = reviewer.run(prompt, sync=False)
-                if getattr(audit, "error", None) is not None:
-                    raise RuntimeError(f"Final-review audit failed for {scope.root_id}: {audit.error}")
-                if hashlib.sha256((workspace / "requirements.yaml").read_bytes()).digest() != yaml_hash:
-                    raise RuntimeError("Final-review agent modified the original requirements.yaml")
-                if reviewer.pending_snapshot != reviewer.baseline:
-                    raise RuntimeError(f"Final-review agent changed files during read-only audit of {scope.root_id}")
-                report = str(getattr(audit, "final_response", "") or "").strip()
-                try:
-                    verdict = _validate_final_review_audit(report, scope)
-                except RuntimeError as error:
-                    print(f"[codex][final-review][audit-invalid] scope={scope.root_id} "
-                          f"attempt={audit_attempt}/2 error={error}\n{report}",
-                          file=sys.stderr, flush=True)
-                    reviewer.retry_unpromoted_final_review_turn()
-                    if audit_attempt == 2:
-                        incomplete_scopes.append(scope.root_id)
-                        audit_reports.append(f"{scope.root_id}: AUDIT INCOMPLETE after two attempts: {error}")
-                        print(f"[codex][final-review][audit-incomplete] scope={scope.root_id} "
-                              "moving_to_next_scope=true", flush=True)
-                        break
-                    prompt = (
-                        f"Your read-only audit of {scope.root_id} failed runner validation: {error}. "
-                        "This is the second and final audit turn for this top-level requirement. "
-                        "Stay in the same scope and session; do not edit or commit. Correct the "
-                        "missing, duplicate, unexpected, or malformed NODE_CHECK/SCENARIO_CHECK "
-                        "lines, verify their evidence against YAML and code, and end with a "
-                        "consistent FINAL_REVIEW_AUDIT verdict. Return a complete replacement "
-                        "report for this scope, not merely the missing lines."
-                    )
-                    continue
-                print(f"[codex][final-review][audit-complete] scope={scope.root_id} "
-                      f"attempt={audit_attempt}/2 verdict={verdict}\n{report}", flush=True)
-                audit_reports.append(f"{scope.root_id}:\n{report}")
-                has_issues = has_issues or verdict == "ISSUES_FOUND"
+        target_manifest = [{
+            "node_id": module.node_id, "name": module.name,
+            "scenario_ids": [spec.scenario_id for spec in _scenario_test_specs(module)],
+        } for module in modules]
+        scope_notice = (
+            f"Review and repair ONLY these target nodes: {list(scope.node_ids)}. "
+            "You may inspect and edit shared product files globally as needed for these targets; "
+            "do not independently audit or repair unchanged/unrelated node behaviors. Preserve "
+            "their existing contracts. The runner schedules only the required probe-filtered tests. "
+        )
+        print(f"[codex][final-review][audit-start] nodes={list(scope.node_ids)} "
+              f"scenarios={len(scope.scenario_ids)}", flush=True)
+        prompt = (
+            "Read-only audit: perform ONE unified review of ALL probe-selected target nodes below. "
+            + scope_notice
+            + "\nTarget nodes and scenarios:\n" + json.dumps(target_manifest, ensure_ascii=False)
+            + "\nSelectively read their content from ./requirements.yaml and relevant ancestor/dependency "
+              "constraints, code, tests, seeds and node designs. Check negative cases, authorization, "
+              "persistence, UI/API reachability and interactions among the targets. Other YAML nodes "
+              "are context only; do not audit entire top-level subtrees. Do not edit or commit in "
+              "this audit turn. Report NODE_CHECK for each listed node and SCENARIO_CHECK for each "
+              "listed scenario, then one FINAL_REVIEW_AUDIT verdict. Mark unverified items UNVERIFIED."
+        )
+        for audit_attempt in (1, 2):
+            audit = reviewer.run(prompt, sync=False)
+            if getattr(audit, "error", None) is not None:
+                raise RuntimeError(f"Final-review unified audit failed: {audit.error}")
+            if hashlib.sha256((workspace / "requirements.yaml").read_bytes()).digest() != yaml_hash:
+                raise RuntimeError("Final-review agent modified the original requirements.yaml")
+            if reviewer.pending_snapshot != reviewer.baseline:
+                raise RuntimeError("Final-review agent changed files during the read-only unified audit")
+            report = str(getattr(audit, "final_response", "") or "").strip()
+            try:
+                verdict = _validate_final_review_audit(report, scope)
+            except RuntimeError as error:
+                print(f"[codex][final-review][audit-invalid] attempt={audit_attempt}/2 "
+                      f"error={error}\n{report}", file=sys.stderr, flush=True)
                 reviewer.retry_unpromoted_final_review_turn()
-                break
-        if incomplete_scopes:
-            print(f"[codex][final-review][audit-incomplete] unresolved={incomplete_scopes}",
-                  file=sys.stderr, flush=True)
-        if not has_issues:
-            if incomplete_scopes:
-                print("[codex][final-review] No validated issues, but some top-level audits "
-                      "remain incomplete; SKIPPED repair, tests, and commit", flush=True)
-            else:
-                print("[codex][final-review] All top-level requirements audited: NO_ISSUES\n"
-                      "[codex][final-review] SKIPPED repair, tests, and commit", flush=True)
+                if audit_attempt == 2:
+                    print("[codex][final-review][audit-incomplete] Unified target audit is incomplete; "
+                          "SKIPPED repair, tests, and commit", file=sys.stderr, flush=True)
+                    return
+                prompt = (
+                    f"Your unified read-only audit failed runner validation: {error}. "
+                    + scope_notice
+                    + "This is the second and final correction attempt in the SAME session. "
+                      "Do not edit or commit. Return a complete replacement report for ALL selected "
+                      "nodes/scenarios with corrected NODE_CHECK/SCENARIO_CHECK lines and a consistent "
+                      "FINAL_REVIEW_AUDIT verdict. Do not add unrelated nodes to the report."
+                )
+                continue
+            print(f"[codex][final-review][audit-complete] nodes={list(scope.node_ids)} "
+                  f"attempt={audit_attempt}/2 verdict={verdict}\n{report}", flush=True)
+            reviewer.retry_unpromoted_final_review_turn()
+            break
+        if verdict == "NO_ISSUES":
+            print("[codex][final-review] All selected nodes audited: NO_ISSUES\n"
+                  "[codex][final-review] SKIPPED repair, tests, and commit", flush=True)
             return
-        print(f"[codex][final-review][issues-before-fix]\n" +
-              "\n\n".join(audit_reports), flush=True)
+        print(f"[codex][final-review][issues-before-fix]\n{report}", flush=True)
 
         gate_report = ""
         for attempt in range(1, 4):
@@ -3492,12 +3458,13 @@ def _run_final_review_phase(
                 "and additive tests; change an old test only when necessary to correct a YAML "
                 "conflict. If you change any old test, end with OLD_TEST_CHANGE lines identifying "
                 "each file, what changed, and why necessary. Do not commit. The runner will run "
-                "every required generated test and every written inherited test with its declared seed."
+                "the required target tests and eligible inherited tests with their declared seeds."
                 if attempt == 1 else
-                f"The full current-stage gate failed. Repair code or add valid tests; change "
+                f"The selected-target gate failed. Repair code or add valid tests; change "
                 f"an old test only when necessary and explain every such file in "
                 f"OLD_TEST_CHANGE lines. Do not commit. Gate report:\n{gate_report}"
             )
+            prompt = scope_notice + prompt
             result = reviewer.run(prompt, sync=False)
             if getattr(result, "error", None) is not None:
                 raise RuntimeError(f"Final-review repair turn {attempt} failed: {result.error}")
@@ -3516,13 +3483,13 @@ def _run_final_review_phase(
                 break
             reviewer.retry_unpromoted_final_review_turn()
         else:
-            raise RuntimeError("Full current-stage test gate did not pass after three final-review turns")
+            raise RuntimeError("Selected-target test gate did not pass after three final-review turns")
 
         verified_snapshot = reviewer.pending_snapshot
         reviewer.retry_unpromoted_final_review_turn()
         reviewer.authorize_commit = True
         committed = reviewer.run(
-            "The runner's full current-stage test gate PASSED. Do not change any files. "
+            scope_notice + "The runner's selected-target test gate PASSED. Do not change any files. "
             "Create exactly one Git commit now with message 'Final review: verify current stage'. "
             "An empty commit is required if there were no changes. Report the commit hash.",
             sync=False,
@@ -3861,21 +3828,116 @@ def _copy_design_baseline(requirements_dir: Path, output_dir: Path, workspace: P
         shutil.copy2(baseline, workspace / "baseline-requirements.yaml")
 
 
-def _previous_node_requirement(module: RequirementModule, requirements_dir: Path) -> str:
-    """Project only this node's old contract and relevant context, never a full test inventory."""
+def _prompt_requirement_nodes(path: Path) -> dict[str, dict[str, Any]]:
+    nodes: dict[str, dict[str, Any]] = {}
+
+    def visit(node: dict[str, Any]) -> None:
+        node_id = str(node.get("id") or node.get("req_id") or "").strip()
+        if node_id:
+            nodes[node_id] = node
+        for child in node.get("children") or []:
+            if isinstance(child, dict):
+                visit(child)
+
+    if path.is_file():
+        visit(yaml.safe_load(path.read_text(encoding="utf-8")))
+    return nodes
+
+
+def _node_prompt_context(
+    module: RequirementModule,
+    previous: RequirementModule | None,
+    old_nodes: dict[str, dict[str, Any]],
+    latest_nodes: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    def contract(node: dict[str, Any]) -> dict[str, Any]:
+        return {key: value for key, value in node.items() if key not in {"scenarios", "children"}}
+
+    ancestors = list(module.ancestor_path)
+    if not ancestors and previous is not None:
+        ancestors = list(previous.ancestor_path)
+    elif old_nodes:
+        # A stage may omit parent folders. Recover only exact numbered parents,
+        # never an unrelated leaf that happens to share a prefix.
+        parent_ids = [module.node_id.rsplit("-", depth)[0]
+                      for depth in range(module.node_id.count("-") - 1, 0, -1)]
+        ancestor_ids = {str(node.get("id") or node.get("req_id")) for node in ancestors}
+        for parent_id in ["ROOT", *parent_ids]:
+            if parent_id not in ancestor_ids and parent_id in old_nodes and parent_id not in latest_nodes:
+                parent = old_nodes[parent_id]
+                if parent_id == "ROOT" or parent.get("children"):
+                    position = next((index for index, node in enumerate(ancestors)
+                                     if str(node.get("id") or node.get("req_id")).startswith(parent_id + "-")),
+                                    len(ancestors))
+                    ancestors.insert(0 if parent_id == "ROOT" else position, parent)
+                    ancestor_ids.add(parent_id)
+
+    dependencies: list[dict[str, Any]] = []
+    seen = {module.node_id}
+    supplied = {str(node.get("id") or node.get("req_id")): node
+                for node in module.dependency_context}
+
+    def visit_reference(node_id: str) -> None:
+        if node_id in seen:
+            return
+        seen.add(node_id)
+        node = latest_nodes.get(node_id) or supplied.get(node_id) or old_nodes.get(node_id)
+        if node is None:
+            return
+        for dependency_id in node.get("dependencies") or []:
+            visit_reference(str(dependency_id).strip())
+        dependencies.append(contract(node))
+        for child in node.get("children") or []:
+            if isinstance(child, dict):
+                visit_reference(str(child.get("id") or child.get("req_id")))
+
+    for node in [*ancestors, module.subtree]:
+        for dependency_id in node.get("dependencies") or []:
+            visit_reference(str(dependency_id).strip())
+    for node_id in supplied:
+        visit_reference(node_id)
+    if not dependencies and previous is not None and "dependencies" not in module.subtree:
+        # An omitted declaration can inherit old context; an explicit [] cannot.
+        dependencies = [contract(node) for node in previous.dependency_context]
+    return {"ancestors": [contract(node) for node in ancestors], "dependencies": dependencies}
+
+
+def _node_requirement_prompt(module: RequirementModule, requirements_dir: Path) -> str:
+    """Render old/new leaf contracts with shared or separate requirement context."""
     baseline = _initial_baseline_requirements(requirements_dir)
-    if baseline is None:
-        return "Previous node requirement: no initial-round document is available for this task."
     previous = next((item for item in load_root_modules(baseline.parent)
-                     if item.node_id == module.node_id), None)
+                     if item.node_id == module.node_id), None) if baseline is not None else None
+    old_nodes = _prompt_requirement_nodes(baseline) if baseline is not None else {}
+    latest_nodes = _prompt_requirement_nodes(requirements_dir / "requirements.yaml")
+    context = _node_prompt_context(module, previous, old_nodes, latest_nodes)
+
+    def block(title: str, value: dict[str, Any]) -> str:
+        content = yaml.safe_dump(value, allow_unicode=True, sort_keys=False).strip()
+        return f"{title}:\n```yaml\n{content}\n```"
+
+    new_title = "New node requirement (latest node YAML, including all scenarios; authoritative)"
+    new_context_title = "New ancestors and transitive prerequisite nodes (scenarios and children removed)"
     if previous is None:
-        return (f"Previous node requirement: no same-ID initial-round node exists for {module.node_id}. "
-                "Use the new requirement below; do not invent an old contract.")
-    context_yaml, previous_yaml = _requirements_yaml(previous, [])
-    return ("Previous node requirement (initial-round YAML; historical context only):\n"
-            f"```yaml\n{previous_yaml}\n```\n"
-            "Previous ancestors and relevant prerequisite contracts (scenarios and children removed):\n"
-            f"```yaml\n{context_yaml}\n```")
+        return block(new_context_title, context) + "\n\n" + block(new_title, module.subtree)
+
+    previous_context = {"ancestors": _requirement_record(previous)["ancestor_path"],
+                        "dependencies": list(previous.dependency_context)}
+    old_block = block("Previous node requirement (initial-round YAML; historical context only)", previous.subtree)
+
+    def comparable(value: dict[str, Any]) -> dict[str, Any]:
+        return {"ancestors": value["ancestors"],
+                "dependencies": {str(node.get("id") or node.get("req_id")): node
+                                 for node in value["dependencies"]}}
+
+    if comparable(context) == comparable(previous_context):
+        return (block("Common ancestors and transitive prerequisite nodes for both previous and new requirements "
+                      "(scenarios and children removed; missing latest context inherited from initial-round YAML)",
+                      previous_context)
+                + "\n\n" + old_block + "\n\n" + block(new_title, module.subtree))
+    return (block("Previous ancestors and relevant prerequisite contracts (scenarios and children removed)",
+                  previous_context)
+            + "\n\n" + old_block + "\n\n" + block(new_context_title, context)
+            + "\n\n" + block(new_title, module.subtree))
 
 
 def _evolution_input_hashes(requirements_dir: Path, baseline: Path | None) -> dict[str, str | None]:
@@ -4061,8 +4123,7 @@ def implement_modules(
     _set_failure_context(stage="checkpoint_repository_setup")
     _prepare_checkpoint_repo(output_dir, skills_dir)
 
-    all_modules = modules
-    modules, evolution_planned = _evolution_execution_modules(
+    modules, _ = _evolution_execution_modules(
         requirements_dir, output_dir, modules, model, resume_completed=resume_completed,
     )
     if not 0 <= resume_completed <= len(modules):
@@ -4478,13 +4539,7 @@ def implement_modules(
             impact_files[module.node_id] = passed_product_files
 
     _set_failure_context(stage="final_review", phase="final-review")
-    if evolution_planned and len(modules) < len(all_modules):
-        # The legacy final reviewer can edit/test ANY node. Do not let it undo
-        # the user's strict no-work/no-tests decision for retained initial nodes.
-        print("[codex][final-review] SKIPPED unrestricted final repair: probe-skipped "
-              "nodes must receive no edits or agent-run tests", flush=True)
-    else:
-        _run_final_review_phase(requirements_dir, output_dir, modules, skills_dir, model)
+    _run_final_review_phase(requirements_dir, output_dir, modules, skills_dir, model)
 
 
 def main() -> int:
@@ -4502,12 +4557,12 @@ def main() -> int:
             _set_failure_context(stage="final_review_only_setup", phase="final-review")
             if not output_dir.is_dir():
                 raise FileNotFoundError(f"Final-review output directory not found: {output_dir}")
-            if _probe_test_directories(output_dir) is not None:
-                print("[codex][final-review] SKIPPED: probe-retained nodes must not be repaired or tested", flush=True)
+            modules = _final_review_modules(output_dir, load_root_modules(requirements_dir))
+            if not modules:
+                print("[codex][final-review] SKIPPED: no probe-selected target nodes", flush=True)
                 return 0
             skills_dir = copy_skills_to_output(log_skills_dir, output_dir)
             log_skills_dir = skills_dir
-            modules = load_root_modules(requirements_dir)
             _prepare_checkpoint_repo(output_dir, skills_dir)
             changed_locks = _ensure_dependencies(output_dir)
             _checkpoint_dependency_repairs(output_dir, changed_locks)

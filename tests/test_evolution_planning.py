@@ -6,6 +6,7 @@ from unittest.mock import patch
 import io
 import json
 import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -370,20 +371,154 @@ class AgentEvolutionPlanTests(unittest.TestCase):
                 check.assert_not_called()
             self.assertEqual(original.read_text(), "unchanged application")
 
-    def test_direct_final_review_cannot_bring_skipped_nodes_back(self):
+    def test_direct_final_review_audits_probe_targets_instead_of_skipping_everything(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             latest, _, modules, _, plan = self.fixture(root)
             target = root / main.EVOLUTION_PLAN_PATH
             target.parent.mkdir(parents=True)
             target.write_text(json.dumps(plan))
-            with patch.object(main, "IsolatedAgent") as agent, \
+            workspace = root / "workspace"
+            workspace.mkdir()
+            prompts = []
+            selected = main._final_review_modules(root, modules)
+            case = self
+
+            class ReviewAgent:
+                def __init__(self, *args):
+                    self.baseline, self.pending_snapshot = {}, None
+                    case.assertIn("global product-code", args[-1])
+
+                def run(self, prompt, sync=False):
+                    prompts.append(prompt)
+                    self.pending_snapshot = self.baseline
+                    case.assertNotIn('"node_id": "A"', prompt)
+                    case.assertIn('"node_id": "B"', prompt)
+                    report = []
+                    for module in selected:
+                        report.append(f"NODE_CHECK: {module.node_id} | PASS | implemented behavior checked")
+                        report.extend(f"SCENARIO_CHECK: {spec.scenario_id} | PASS | scenario checked"
+                                      for spec in main._scenario_test_specs(module))
+                    report.append("FINAL_REVIEW_AUDIT: NO_ISSUES")
+                    return SimpleNamespace(error=None, final_response="\n".join(report))
+
+                def retry_unpromoted_final_review_turn(self):
+                    self.pending_snapshot = None
+
+                def close(self):
+                    pass
+
+            with patch.object(main, "IsolatedAgent", ReviewAgent), \
                  patch.object(main, "_run_scenario_tests") as tests, \
-                 patch.object(main, "prepare_agent_workspace") as workspace:
+                 patch.object(main, "prepare_agent_workspace", return_value=workspace), \
+                 redirect_stdout(io.StringIO()):
                 main._run_final_review_phase(latest, root, modules, root, None)
-            agent.assert_not_called()
+            self.assertEqual([module.node_id for module in selected], ["B", "C", "D"])
+            self.assertEqual(len(prompts), 1)
             tests.assert_not_called()
-            workspace.assert_not_called()
+
+    def test_final_review_only_entrypoint_keeps_probe_selected_nodes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            latest, _, modules, _, plan = self.fixture(root)
+            target = root / main.EVOLUTION_PLAN_PATH
+            target.parent.mkdir(parents=True)
+            target.write_text(json.dumps(plan))
+            args = SimpleNamespace(requirement_path=str(latest), output_dir=str(root), final_review_only=True)
+            with patch.object(main, "parse_args", return_value=args), \
+                 patch.object(main, "copy_skills_to_output", return_value=root), \
+                 patch.object(main, "_prepare_checkpoint_repo"), \
+                 patch.object(main, "_ensure_dependencies", return_value=set()), \
+                 patch.object(main, "_checkpoint_dependency_repairs"), \
+                 patch.object(main, "_ensure_playwright_browser"), \
+                 patch.object(main, "_run_final_review_phase") as review:
+                self.assertEqual(main.main(), 0)
+            review.assert_called_once()
+            self.assertEqual([module.node_id for module in review.call_args.args[2]], ["B", "C", "D"])
+
+    def test_final_review_repairs_shared_code_and_gates_only_probe_allowed_tests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            latest, _, modules, _, plan = self.fixture(root)
+            output = root / "project"
+            plan_path = output / main.EVOLUTION_PLAN_PATH
+            plan_path.parent.mkdir(parents=True)
+            plan_path.write_text(json.dumps(plan))
+            shared = output / "backend/src/shared.js"
+            shared.parent.mkdir(parents=True)
+            shared.write_text("// existing shared implementation\n")
+            seed = output / main.SEED_DIRECTORY / "empty.json"
+            seed.parent.mkdir(parents=True)
+            seed.write_text("{}")
+            for module in modules:
+                for spec in main._scenario_test_specs(module):
+                    test = output / spec.test_file
+                    test.parent.mkdir(parents=True)
+                    test.write_text("// ARC_BENCH_SEED: empty.json\n"
+                                    "const {test}=require('@playwright/test'); test('flow',()=>{});\n")
+            commit_baseline(output)
+            selected = main._final_review_modules(output, modules)
+            events, workspaces = [], []
+            case = self
+
+            class ReviewAgent(IsolatedAgent):
+                def __init__(self, workspace, target, requirements, role, files, model, instructions):
+                    self.workspace, self.output_dir, self.requirements_dir = workspace, target, requirements
+                    self.role, self.test_files = role, files
+                    self.authorize_commit, self.commit_message = False, None
+                    self.baseline, self.pending_snapshot = self._snapshot(), None
+                    workspaces.append(workspace)
+
+                def run(self, prompt, sync=False):
+                    case.assertIn("['B', 'C', 'D']", prompt)
+                    if not events:
+                        events.append("audit")
+                        report = []
+                        for module in selected:
+                            status = "ISSUE" if module.node_id == "B" else "PASS"
+                            report.append(f"NODE_CHECK: {module.node_id} | {status} | checked behavior")
+                            report.extend(f"SCENARIO_CHECK: {spec.scenario_id} | {status} | checked scenario"
+                                          for spec in main._scenario_test_specs(module))
+                        report.append("FINAL_REVIEW_AUDIT: ISSUES_FOUND")
+                        response = "\n".join(report)
+                    elif self.authorize_commit:
+                        events.append("commit")
+                        self.commit_message = "Final review: fix probe-selected nodes"
+                        subprocess.run(["git", "add", "backend/src/shared.js"], cwd=self.workspace, check=True)
+                        subprocess.run(["git", "commit", "-qm", self.commit_message], cwd=self.workspace, check=True)
+                        response = "Committed verified repair"
+                    else:
+                        events.append("repair")
+                        (self.workspace / "backend/src/shared.js").write_text("// shared fix required by node B\n")
+                        response = "Fixed node B through its shared implementation"
+                    current = self._snapshot()
+                    self._changed_files(current)
+                    self.pending_snapshot = current
+                    return SimpleNamespace(error=None, final_response=response)
+
+                def close(self):
+                    pass
+
+            def gate(workspace, specs):
+                events.append("gate")
+                expected = {spec.test_file for module in selected for spec in main._scenario_test_specs(module)}
+                case.assertEqual({spec.test_file for spec in specs}, expected)
+                return True, "selected tests passed"
+
+            try:
+                with patch.object(main, "IsolatedAgent", ReviewAgent), \
+                     patch.object(main, "_run_scenario_tests", side_effect=gate), \
+                     redirect_stdout(io.StringIO()):
+                    main._run_final_review_phase(latest, output, modules, Path(main.__file__).parent / "skills", None)
+                self.assertEqual(events, ["audit", "repair", "gate", "commit"])
+                self.assertEqual(shared.read_text(), "// shared fix required by node B\n")
+                message = subprocess.run(["git", "log", "-1", "--format=%s"], cwd=output,
+                                         check=True, capture_output=True, text=True).stdout.strip()
+                self.assertEqual(message, "Final review: fix probe-selected nodes")
+                self.assertEqual(json.loads(plan_path.read_text()), plan)
+            finally:
+                for workspace in workspaces:
+                    shutil.rmtree(workspace)
 
     def test_resume_without_original_plan_stops_before_paid_agent(self):
         with tempfile.TemporaryDirectory() as directory:

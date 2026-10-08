@@ -722,7 +722,7 @@ class FinalReviewTests(unittest.TestCase):
             "children": [{"id": "REQ-1", "scenarios": [{"name": "flow", "steps": []}]}],
         }))
 
-    def test_audit_scope_requires_nonleaf_leaf_and_scenario_coverage(self):
+    def test_audit_scope_requires_only_selected_nodes_and_all_their_scenarios(self):
         with tempfile.TemporaryDirectory() as directory:
             requirements = Path(directory)
             (requirements / "requirements.yaml").write_text(yaml.safe_dump({
@@ -732,8 +732,8 @@ class FinalReviewTests(unittest.TestCase):
                     ],
                 }],
             }))
-            scope = main._final_review_scopes(requirements)[0]
-            self.assertEqual(scope.node_ids, ("REQ-1", "REQ-1-1"))
+            scope = main._final_review_scope(main.load_root_modules(requirements))
+            self.assertEqual(scope.node_ids, ("REQ-1-1",))
             self.assertEqual(scope.scenario_ids, ("REQ-1-1-SCN-1", "REQ-1-1-SCN-2"))
             last_leaf_only = (
                 "NODE_CHECK: REQ-1-1 | PASS | leaf code found\n"
@@ -743,7 +743,6 @@ class FinalReviewTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "missing=.*REQ-1"):
                 main._validate_final_review_audit(last_leaf_only, scope)
             complete = (
-                "NODE_CHECK: REQ-1 | PASS | parent rule enforced\n"
                 "NODE_CHECK: REQ-1-1 | PASS | leaf behavior observed\n"
                 "SCENARIO_CHECK: REQ-1-1-SCN-1 | PASS | first flow observed\n"
                 "SCENARIO_CHECK: REQ-1-1-SCN-2 | PASS | second flow observed\n"
@@ -751,20 +750,15 @@ class FinalReviewTests(unittest.TestCase):
             )
             self.assertEqual(main._validate_final_review_audit(complete, scope), "NO_ISSUES")
 
-    def test_multiple_top_level_requirements_use_one_review_session(self):
+    def test_nodes_from_multiple_top_levels_use_one_combined_audit(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            requirements = root / "requirements"
-            output = root / "output"
-            workspace = root / "workspace"
-            requirements.mkdir()
-            output.mkdir()
-            workspace.mkdir()
+            requirements, output, workspace = root / "requirements", root / "output", root / "workspace"
+            for target in (requirements, output, workspace):
+                target.mkdir()
             (requirements / "requirements.yaml").write_text(yaml.safe_dump({
                 "id": "ROOT", "children": [
-                    {"id": "REQ-1", "children": [
-                        {"id": "REQ-1-1", "scenarios": [{"name": "first"}]},
-                    ]},
+                    {"id": "REQ-1", "children": [{"id": "REQ-1-1", "scenarios": [{"name": "first"}]}]},
                     {"id": "REQ-2", "scenarios": [{"name": "second"}]},
                 ],
             }))
@@ -774,25 +768,21 @@ class FinalReviewTests(unittest.TestCase):
             class ReviewAgent:
                 def __init__(self, *args, **kwargs):
                     events.append("session-start")
-                    self.baseline = {}
-                    self.pending_snapshot = None
+                    self.baseline, self.pending_snapshot = {}, None
 
                 def run(self, prompt, *, sync=True):
+                    events.append("audit-all")
+                    assert '"node_id": "REQ-1-1"' in prompt
+                    assert '"node_id": "REQ-2"' in prompt
+                    assert '"node_id": "REQ-1"' not in prompt
                     self.pending_snapshot = self.baseline
-                    if "satisfies REQ-1," in prompt:
-                        events.append("REQ-1")
-                        response = (
-                            "NODE_CHECK: REQ-1 | PASS | parent rule checked\n"
-                            "NODE_CHECK: REQ-1-1 | PASS | leaf behavior checked\n"
-                            "SCENARIO_CHECK: REQ-1-1-SCN-1 | PASS | first flow checked\n"
-                        )
-                    else:
-                        events.append("REQ-2")
-                        response = (
-                            "NODE_CHECK: REQ-2 | PASS | second behavior checked\n"
-                            "SCENARIO_CHECK: REQ-2-SCN-1 | PASS | second flow checked\n"
-                        )
-                    return SimpleNamespace(error=None, final_response=response + "FINAL_REVIEW_AUDIT: NO_ISSUES")
+                    return SimpleNamespace(error=None, final_response=(
+                        "NODE_CHECK: REQ-1-1 | PASS | leaf behavior and inherited rule checked\n"
+                        "NODE_CHECK: REQ-2 | PASS | second behavior checked\n"
+                        "SCENARIO_CHECK: REQ-1-1-SCN-1 | PASS | first flow checked\n"
+                        "SCENARIO_CHECK: REQ-2-SCN-1 | PASS | second flow checked\n"
+                        "FINAL_REVIEW_AUDIT: NO_ISSUES"
+                    ))
 
                 def retry_unpromoted_final_review_turn(self):
                     self.pending_snapshot = None
@@ -806,62 +796,38 @@ class FinalReviewTests(unittest.TestCase):
                  patch.object(main, "_run_checkpoint") as checkpoint, \
                  patch("sys.stdout", new_callable=io.StringIO) as log:
                 main._run_final_review_phase(requirements, output, modules, root, None)
-            self.assertEqual(events, ["session-start", "REQ-1", "REQ-2", "session-close"])
-            for scope in ("REQ-1", "REQ-2"):
-                self.assertTrue(any(
-                    "[audit-complete]" in line and f"scope={scope}" in line
-                    and "attempt=1/2" in line and "verdict=NO_ISSUES" in line
-                    for line in log.getvalue().splitlines()
-                ))
+            self.assertEqual(events, ["session-start", "audit-all", "session-close"])
+            self.assertEqual(log.getvalue().count("[audit-complete]"), 1)
+            self.assertIn("attempt=1/2 verdict=NO_ISSUES", log.getvalue())
             tests.assert_not_called()
             checkpoint.assert_not_called()
 
-    def test_invalid_audit_is_retried_once_then_next_top_level_is_audited(self):
+    def test_incomplete_combined_audit_is_retried_once_then_skips_repair(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            requirements = root / "requirements"
-            output = root / "output"
-            workspace = root / "workspace"
-            requirements.mkdir()
-            output.mkdir()
-            workspace.mkdir()
+            requirements, output, workspace = root / "requirements", root / "output", root / "workspace"
+            for target in (requirements, output, workspace):
+                target.mkdir()
             (requirements / "requirements.yaml").write_text(yaml.safe_dump({
                 "id": "ROOT", "children": [
-                    {"id": "REQ-1", "children": [
-                        {"id": "REQ-1-1", "scenarios": [{"name": "first"}]},
-                    ]},
+                    {"id": "REQ-1", "scenarios": [{"name": "first"}]},
                     {"id": "REQ-2", "scenarios": [{"name": "second"}]},
                 ],
             }))
-            turns = []
+            prompts = []
 
             class ReviewAgent:
                 def __init__(self, *args, **kwargs):
-                    self.baseline = {}
-                    self.pending_snapshot = None
+                    self.baseline, self.pending_snapshot = {}, None
 
                 def run(self, prompt, *, sync=True):
+                    prompts.append(prompt)
                     self.pending_snapshot = self.baseline
-                    if "failed runner validation" in prompt:
-                        turns.append("REQ-1-retry")
-                        assert "missing=" in prompt
-                        response = (
-                            "NODE_CHECK: REQ-1-1 | PASS | only leaf checked\n"
-                            "SCENARIO_CHECK: REQ-1-1-SCN-1 | PASS | first flow checked\n"
-                        )
-                    elif "satisfies REQ-1," in prompt:
-                        turns.append("REQ-1-first")
-                        response = (
-                            "NODE_CHECK: REQ-1-1 | PASS | only leaf checked\n"
-                            "SCENARIO_CHECK: REQ-1-1-SCN-1 | PASS | first flow checked\n"
-                        )
-                    else:
-                        turns.append("REQ-2-first")
-                        response = (
-                            "NODE_CHECK: REQ-2 | PASS | second node checked\n"
-                            "SCENARIO_CHECK: REQ-2-SCN-1 | PASS | second flow checked\n"
-                        )
-                    return SimpleNamespace(error=None, final_response=response + "FINAL_REVIEW_AUDIT: NO_ISSUES")
+                    return SimpleNamespace(error=None, final_response=(
+                        "NODE_CHECK: REQ-1 | PASS | only first node checked\n"
+                        "SCENARIO_CHECK: REQ-1-SCN-1 | PASS | only first flow checked\n"
+                        "FINAL_REVIEW_AUDIT: NO_ISSUES"
+                    ))
 
                 def retry_unpromoted_final_review_turn(self):
                     self.pending_snapshot = None
@@ -874,18 +840,12 @@ class FinalReviewTests(unittest.TestCase):
                  patch.object(main, "_run_scenario_tests") as tests, \
                  patch("sys.stdout", new_callable=io.StringIO) as stdout, \
                  patch("sys.stderr", new_callable=io.StringIO) as stderr:
-                main._run_final_review_phase(
-                    requirements, output, main.load_root_modules(requirements), root, None,
-                )
-            self.assertEqual(turns, ["REQ-1-first", "REQ-1-retry", "REQ-2-first"])
-            self.assertIn("scope=REQ-1 moving_to_next_scope=true", stdout.getvalue())
-            self.assertTrue(any(
-                "[audit-complete]" in line and "scope=REQ-2" in line
-                and "attempt=1/2" in line and "verdict=NO_ISSUES" in line
-                for line in stdout.getvalue().splitlines()
-            ))
-            self.assertIn("unresolved=['REQ-1']", stderr.getvalue())
-            self.assertNotIn("All top-level requirements audited: NO_ISSUES", stdout.getvalue())
+                main._run_final_review_phase(requirements, output, main.load_root_modules(requirements), root, None)
+            self.assertEqual(len(prompts), 2)
+            self.assertIn("failed runner validation", prompts[1])
+            self.assertIn("REQ-2", prompts[1])
+            self.assertIn("Unified target audit is incomplete", stderr.getvalue())
+            self.assertNotIn("[audit-complete]", stdout.getvalue())
             tests.assert_not_called()
 
     def test_audit_correction_is_accepted_in_same_session(self):
@@ -3004,7 +2964,7 @@ class WorkflowTests(unittest.TestCase):
 
 
 class PipelinedWorkflowTests(unittest.TestCase):
-    def test_evolution_skip_prevents_test_implementation_and_unrestricted_final_repair(self):
+    def test_evolution_skip_keeps_leaf_work_scoped_and_runs_final_review_for_selected_nodes(self):
         # Mock comparison MODEL output, not a production hard-coded selection.
         def selected(requirements, output, modules, model, **kwargs):
             return [main.replace(modules[-1], index=1, total=1)], True
@@ -3013,7 +2973,8 @@ class PipelinedWorkflowTests(unittest.TestCase):
              patch.object(main, "_run_final_review_phase") as final_review:
             events, error, _ = self.exercise()
         self.assertIsNone(error)
-        final_review.assert_not_called()
+        final_review.assert_called_once()
+        self.assertEqual([module.node_id for module in final_review.call_args.args[2]], ["C"])
         for event in events:
             if event[0] == "run":
                 self.assertEqual(event[2], "C")
