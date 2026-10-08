@@ -1,0 +1,35 @@
+{
+  "accounts": [
+    {
+      "username": "issue-viewer",
+      "email": "issue-viewer@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    }
+  ],
+  "organizations": [
+    {
+      "name": "acme-demo",
+      "display_name": "Acme Demo",
+      "repositories": [
+        {
+          "name": "acme-docs",
+          "visibility": "public",
+          "grants": [
+            {
+              "username": "issue-viewer",
+              "role": "Read"
+            }
+          ],
+          "issues": [
+            {
+              "title": "Protected onboarding issue",
+              "state": "open"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

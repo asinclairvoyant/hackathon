@@ -1,0 +1,87 @@
+{
+  "accounts": [
+    {
+      "username": "change-request-author",
+      "email": "change-request-author@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    },
+    {
+      "username": "pr-reviewer",
+      "email": "pr-reviewer@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    }
+  ],
+  "organizations": [
+    {
+      "name": "acme-demo",
+      "display_name": "Acme Demo",
+      "repositories": [
+        {
+          "name": "acme-docs",
+          "visibility": "public",
+          "default_branch": "main",
+          "grants": [
+            {
+              "username": "pr-reviewer",
+              "role": "Write"
+            }
+          ],
+          "branches": [
+            {
+              "name": "main",
+              "commits": [
+                {
+                  "message": "Document search flow",
+                  "author": "change-request-author",
+                  "files": [
+                    {
+                      "path": "src/README.md",
+                      "content": "Document search flow"
+                    },
+                    {
+                      "path": "src/search.ts",
+                      "content": "export function search(query: string): string[] {\n  return [];\n}"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "feature-change-request",
+              "commits": [
+                {
+                  "message": "Implement search indexing",
+                  "author": "change-request-author",
+                  "files": [
+                    {
+                      "path": "src/README.md",
+                      "content": "Document search flow"
+                    },
+                    {
+                      "path": "src/search.ts",
+                      "content": "export function search(query: string): string[] {\n  return index.query(query);\n}\n\nexport function indexAll(): void {\n  index.rebuild();\n}"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "pull_requests": [
+            {
+              "title": "Change request onboarding PR",
+              "status": "open",
+              "author": "change-request-author",
+              "base_branch": "main",
+              "compare_branch": "feature-change-request",
+              "description": "Onboarding pull request ready for a change-request review"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,83 @@
+{
+  "accounts": [
+    {
+      "username": "protected-author",
+      "email": "protected-author@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    },
+    {
+      "username": "pr-viewer",
+      "email": "pr-viewer@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    }
+  ],
+  "organizations": [
+    {
+      "name": "acme-demo",
+      "display_name": "Acme Demo",
+      "repositories": [
+        {
+          "name": "acme-docs",
+          "visibility": "public",
+          "default_branch": "main",
+          "grants": [
+            {
+              "username": "pr-viewer",
+              "role": "Read"
+            }
+          ],
+          "branches": [
+            {
+              "name": "main",
+              "commits": [
+                {
+                  "message": "Document search flow",
+                  "author": "protected-author",
+                  "files": [
+                    {
+                      "path": "src/README.md",
+                      "content": "Document search flow"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "feature-protected",
+              "commits": [
+                {
+                  "message": "Add protected onboarding guide",
+                  "author": "protected-author",
+                  "files": [
+                    {
+                      "path": "src/README.md",
+                      "content": "Document search flow"
+                    },
+                    {
+                      "path": "protected-onboarding.md",
+                      "content": "Protected onboarding notes"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "pull_requests": [
+            {
+              "title": "Protected onboarding PR",
+              "status": "open",
+              "author": "protected-author",
+              "base_branch": "main",
+              "compare_branch": "feature-protected",
+              "description": "Onboarding pull request readable without close or reopen controls"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

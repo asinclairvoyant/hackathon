@@ -1,0 +1,35 @@
+{
+  "workbooks": [
+    {
+      "name": "Q3 Sales",
+      "lastUpdated": "2026-10-01T12:00:00Z",
+      "worksheets": [
+        {
+          "name": "Sheet1",
+          "cells": {
+            "A1": "Region",
+            "B1": "Sales",
+            "A2": "East",
+            "B2": "1200",
+            "A3": "North",
+            "B3": "800"
+          },
+          "filter": {
+            "region": "A1:B3"
+          },
+          "validation": [
+            {
+              "range": { "start": "B2", "end": "B3" },
+              "type": "number",
+              "params": { "min": 0, "max": 100 }
+            }
+          ]
+        },
+        {
+          "name": "Sheet2",
+          "cells": {}
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "accounts": [
+    {
+      "username": "issue-editor",
+      "email": "issue-editor@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    }
+  ],
+  "organizations": [
+    {
+      "name": "acme-demo",
+      "display_name": "Acme Demo",
+      "repositories": [
+        {
+          "name": "acme-docs",
+          "visibility": "public",
+          "labels": [
+            {
+              "name": "bug",
+              "color": "#d73a4a"
+            }
+          ],
+          "grants": [
+            {
+              "username": "issue-editor",
+              "role": "Maintain"
+            }
+          ],
+          "issues": [
+            {
+              "title": "Labelable onboarding issue",
+              "state": "open"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

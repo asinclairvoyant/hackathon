@@ -1,0 +1,47 @@
+{
+  "accounts": [
+    {
+      "username": "branch-contributor",
+      "email": "branch-contributor@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    }
+  ],
+  "organizations": [
+    {
+      "name": "branch-demo-org",
+      "display_name": "Branch Demo",
+      "repositories": [
+        {
+          "name": "branch-switch-demo",
+          "visibility": "public",
+          "default_branch": "main",
+          "grants": [
+            {
+              "username": "branch-contributor",
+              "role": "Write"
+            }
+          ],
+          "branches": [
+            {
+              "name": "main",
+              "commits": [
+                {
+                  "message": "Add demo readme",
+                  "author": "branch-contributor",
+                  "files": [
+                    {
+                      "path": "README.md",
+                      "content": "Branch switch demo"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

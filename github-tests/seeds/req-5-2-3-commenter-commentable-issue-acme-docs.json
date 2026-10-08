@@ -1,0 +1,35 @@
+{
+  "accounts": [
+    {
+      "username": "issue-commenter",
+      "email": "issue-commenter@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    }
+  ],
+  "organizations": [
+    {
+      "name": "acme-demo",
+      "display_name": "Acme Demo",
+      "repositories": [
+        {
+          "name": "acme-docs",
+          "visibility": "public",
+          "grants": [
+            {
+              "username": "issue-commenter",
+              "role": "Write"
+            }
+          ],
+          "issues": [
+            {
+              "title": "Commentable onboarding issue",
+              "state": "open"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

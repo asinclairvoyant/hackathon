@@ -1,0 +1,25 @@
+{
+  "workbooks": [
+    {
+      "name": "Q3 Sales",
+      "lastUpdated": "2026-10-01T12:00:00Z",
+      "worksheets": [
+        {
+          "name": "Sheet1",
+          "cells": {
+            "A1": "Region",
+            "A2": "East",
+            "B2": "1200",
+            "A3": "North",
+            "B3": "800",
+            "C1": "=B2+B3"
+          }
+        },
+        {
+          "name": "Sheet2",
+          "cells": {}
+        }
+      ]
+    }
+  ]
+}

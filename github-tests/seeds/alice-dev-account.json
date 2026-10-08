@@ -1,0 +1,11 @@
+{
+  "accounts": [
+    {
+      "username": "alice-dev",
+      "email": "alice.dev@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    }
+  ]
+}

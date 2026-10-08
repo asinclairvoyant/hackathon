@@ -1,0 +1,23 @@
+{
+  "workbooks": [
+    {
+      "name": "Q3 Sales",
+      "lastUpdated": "2026-10-01T12:00:00Z",
+      "worksheets": [
+        {
+          "name": "Sheet1",
+          "cells": {
+            "A1": "Item",
+            "B1": "Qty",
+            "A2": "Pen",
+            "B2": "4",
+            "D1": "",
+            "E1": "",
+            "D2": "",
+            "E2": ""
+          }
+        }
+      ]
+    }
+  ]
+}

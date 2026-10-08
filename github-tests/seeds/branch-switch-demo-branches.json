@@ -1,0 +1,50 @@
+{
+  "accounts": [
+    {
+      "username": "repo-owner",
+      "email": "repo-owner@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true,
+      "repositories": [
+        {
+          "name": "branch-switch-demo",
+          "visibility": "public",
+          "default_branch": "main",
+          "branches": [
+            {
+              "name": "main",
+              "commits": [
+                {
+                  "message": "Add demo readme",
+                  "author": "repo-owner",
+                  "files": [
+                    {
+                      "path": "README.md",
+                      "content": "Branch switch demo"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "feature-search",
+              "commits": [
+                {
+                  "message": "Add search feature notes",
+                  "author": "repo-owner",
+                  "files": [
+                    {
+                      "path": "main-only.md",
+                      "content": "Available only on the feature-search branch"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

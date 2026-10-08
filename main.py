@@ -3874,8 +3874,8 @@ def _run_implementation_with_scope_repair(
     raise AssertionError("Unreachable implementation scope-repair loop")
 
 
-def _initial_baseline_requirements(requirements_dir: Path, output_dir: Path | None = None) -> Path | None:
-    """Resolve the complete packaged initial-round document for either competition task."""
+def _requirement_task(requirements_dir: Path) -> str | None:
+    """Select packaged task inputs from the current document's root name."""
     latest = requirements_dir / "requirements.yaml"
     if not latest.is_file():
         return None
@@ -3883,15 +3883,37 @@ def _initial_baseline_requirements(requirements_dir: Path, output_dir: Path | No
     name = str(payload.get("name") or "") if isinstance(payload, dict) else ""
     folded = name.casefold()
     if folded.startswith("github"):
-        task = "github"
+        return "github"
     elif "spreadsheet" in folded or "sheet" in folded:
-        task = "sheet"
-    else:
+        return "sheet"
+    return None
+
+
+def _initial_baseline_requirements(requirements_dir: Path, output_dir: Path | None = None) -> Path | None:
+    """Resolve the complete packaged initial-round document for either competition task."""
+    task = _requirement_task(requirements_dir)
+    if task is None:
         return None
     baseline = Path(__file__).resolve().parent / "baseline-requirements" / task / "requirements.yaml"
     if not baseline.is_file():
         raise FileNotFoundError(f"The packaged full initial-round {task} requirements are missing")
     return baseline
+
+
+def _copy_initial_tests(requirements_dir: Path, output_dir: Path) -> Path | None:
+    """Overlay the task's entire old test bundle onto the platform test directory."""
+    task = _requirement_task(requirements_dir)
+    if task is None:
+        return None
+    source = Path(__file__).resolve().parent / f"{task}-tests"
+    for folder in ("requirements", "seeds"):
+        if not (source / folder).is_dir():
+            raise FileNotFoundError(f"Packaged initial {task} test directory not found: {source / folder}")
+    destination = output_dir / "backend" / "test-e2e"
+    shutil.copytree(source, destination, dirs_exist_ok=True)
+    print(f"[codex][initial-tests] task={task} source={source.name} "
+          "destination=backend/test-e2e overwrite=true", flush=True)
+    return destination
 
 
 def _copy_design_baseline(requirements_dir: Path, output_dir: Path, workspace: Path) -> None:
@@ -4102,9 +4124,7 @@ def _evolution_execution_modules(
     latest = requirements_dir / "requirements.yaml"
     if not latest.is_file():
         return modules, False
-    root = yaml.safe_load(latest.read_text(encoding="utf-8"))
-    name = str(root.get("name") or "").casefold() if isinstance(root, dict) else ""
-    if not (name.startswith("github") or "spreadsheet" in name or "sheet" in name):
+    if _requirement_task(requirements_dir) is None:
         return modules, False
     baseline = _initial_baseline_requirements(requirements_dir, output_dir)
     hashes = _evolution_input_hashes(requirements_dir, baseline)
@@ -4633,6 +4653,8 @@ def main() -> int:
             if not modules:
                 print("[codex][final-review] SKIPPED: no probe-selected target nodes", flush=True)
                 return 0
+            _set_failure_context(stage="initial_tests_copy", phase="final-review")
+            _copy_initial_tests(requirements_dir, output_dir)
             skills_dir = copy_skills_to_output(log_skills_dir, output_dir)
             log_skills_dir = skills_dir
             _prepare_checkpoint_repo(output_dir, skills_dir)
@@ -4651,6 +4673,8 @@ def main() -> int:
         log_skills_dir = skills_dir
         _set_failure_context(stage="requirements_load")
         modules = load_root_modules(requirements_dir)
+        _set_failure_context(stage="initial_tests_copy")
+        _copy_initial_tests(requirements_dir, output_dir)
         implement_modules(requirements_dir, output_dir, modules, skills_dir,
                           resume_completed=args.resume_completed)
         return 0

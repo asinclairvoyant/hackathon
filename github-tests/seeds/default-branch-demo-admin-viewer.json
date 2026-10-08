@@ -1,0 +1,57 @@
+{
+  "accounts": [
+    {
+      "username": "default-branch-admin",
+      "email": "default-branch-admin@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true,
+      "repositories": [
+        {
+          "name": "default-branch-demo",
+          "visibility": "public",
+          "default_branch": "main",
+          "branches": [
+            {
+              "name": "main",
+              "commits": [
+                {
+                  "message": "Add default branch demo readme",
+                  "author": "default-branch-admin",
+                  "files": [
+                    {
+                      "path": "README.md",
+                      "content": "Default branch demo readme"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "release",
+              "commits": [
+                {
+                  "message": "Add release notes",
+                  "author": "default-branch-admin",
+                  "files": [
+                    {
+                      "path": "release-notes.md",
+                      "content": "Release branch notes"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "username": "default-branch-viewer",
+      "email": "default-branch-viewer@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    }
+  ]
+}

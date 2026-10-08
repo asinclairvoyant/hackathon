@@ -1,0 +1,29 @@
+{
+  "accounts": [
+    {
+      "username": "visibility-admin",
+      "email": "visibility-admin@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    }
+  ],
+  "organizations": [
+    {
+      "name": "acme-demo",
+      "display_name": "Acme Demo",
+      "repositories": [
+        {
+          "name": "visibility-demo",
+          "visibility": "private",
+          "grants": [
+            {
+              "username": "visibility-admin",
+              "role": "Admin"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

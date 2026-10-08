@@ -1,0 +1,49 @@
+{
+  "accounts": [
+    {
+      "username": "alice-dev",
+      "email": "alice.dev@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true,
+      "repositories": [
+        {
+          "name": "acme-docs",
+          "visibility": "public",
+          "default_branch": "main",
+          "branches": [
+            {
+              "name": "main",
+              "commits": [
+                {
+                  "message": "Document search flow",
+                  "author": "alice-dev",
+                  "files": [
+                    {
+                      "path": "src/README.md",
+                      "content": "Document search flow"
+                    },
+                    {
+                      "path": "src/search.ts",
+                      "content": "export function search(query: string): string[] {\n  return [];\n}"
+                    }
+                  ]
+                },
+                {
+                  "message": "Implement search indexing",
+                  "author": "alice-dev",
+                  "files": [
+                    {
+                      "path": "src/search.ts",
+                      "content": "export function search(query: string): string[] {\n  return index.query(query);\n}\n\nexport function indexAll(): void {\n  index.rebuild();\n}"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

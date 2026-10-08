@@ -1,0 +1,11 @@
+{
+  "accounts": [
+    {
+      "username": "recovery-visibility",
+      "email": "recovery-visibility@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    }
+  ]
+}

@@ -1,0 +1,82 @@
+{
+  "accounts": [
+    {
+      "username": "pr-author",
+      "email": "pr-author@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    },
+    {
+      "username": "bob-reviewer",
+      "email": "bob-reviewer@example.test",
+      "verified": true,
+      "available": true
+    }
+  ],
+  "organizations": [
+    {
+      "name": "acme-demo",
+      "display_name": "Acme Demo",
+      "repositories": [
+        {
+          "name": "acme-docs",
+          "visibility": "public",
+          "default_branch": "main",
+          "grants": [
+            {
+              "username": "bob-reviewer",
+              "role": "Write"
+            }
+          ],
+          "branches": [
+            {
+              "name": "main",
+              "commits": [
+                {
+                  "message": "Document search flow",
+                  "author": "pr-author",
+                  "files": [
+                    {
+                      "path": "src/README.md",
+                      "content": "Document search flow"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "feature-reviewer",
+              "commits": [
+                {
+                  "message": "Add reviewer request guide",
+                  "author": "pr-author",
+                  "files": [
+                    {
+                      "path": "src/README.md",
+                      "content": "Document search flow"
+                    },
+                    {
+                      "path": "reviewer-guide.md",
+                      "content": "Reviewer request guide"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "pull_requests": [
+            {
+              "title": "Reviewer request onboarding PR",
+              "status": "open",
+              "author": "pr-author",
+              "base_branch": "main",
+              "compare_branch": "feature-reviewer",
+              "description": "Onboarding pull request for reviewer requests"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -3,6 +3,13 @@ without selecting or editing nodes from the respective `hackathon--github` and
 `hackathon--sheet` directories in `arcbench-hackathon-requirements-new` in v6.7.1.
 They are historical task data, never instructions for an agent's role.
 
+The same root-name task selection also installs `github-tests/` or `sheet-tests/`
+into the platform workspace's `backend/test-e2e/` before probe/checkpoint setup.
+The source tree is preserved, including `requirements/req_*/*.spec.js` and
+`seeds/*.json`. The entire selected bundle is copied with same-name destination
+files overwritten, including seeds provided by the platform. Unrecognized tasks
+do not install either test bundle.
+
 Each task's fixed complete YAML is copied into its probe, design, and design-review
 workspaces as `baseline-requirements.yaml`; latest requirements remain in
 `requirements.yaml`. Test and implementation prompts receive only the matching

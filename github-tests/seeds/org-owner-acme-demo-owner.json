@@ -1,0 +1,23 @@
+{
+  "accounts": [
+    {
+      "username": "org-owner",
+      "email": "org-owner@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    }
+  ],
+  "organizations": [
+    {
+      "name": "acme-demo",
+      "display_name": "Acme Demo",
+      "members": [
+        {
+          "username": "org-owner",
+          "role": "Owner"
+        }
+      ]
+    }
+  ]
+}

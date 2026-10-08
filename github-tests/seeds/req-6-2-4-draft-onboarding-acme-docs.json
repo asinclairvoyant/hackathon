@@ -1,0 +1,66 @@
+{
+  "accounts": [
+    {
+      "username": "draft-author",
+      "email": "draft-author@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    }
+  ],
+  "organizations": [
+    {
+      "name": "acme-demo",
+      "display_name": "Acme Demo",
+      "repositories": [
+        {
+          "name": "acme-docs",
+          "visibility": "public",
+          "default_branch": "main",
+          "branches": [
+            {
+              "name": "main",
+              "commits": [
+                {
+                  "message": "Document search flow",
+                  "author": "draft-author",
+                  "files": [
+                    {
+                      "path": "src/README.md",
+                      "content": "Document search flow"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "draft-feature",
+              "commits": [
+                {
+                  "message": "Add draft onboarding notes",
+                  "author": "draft-author",
+                  "files": [
+                    {
+                      "path": "draft-onboarding.md",
+                      "content": "Draft onboarding notes"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "pull_requests": [
+            {
+              "title": "Draft onboarding update",
+              "status": "draft",
+              "author": "draft-author",
+              "base_branch": "main",
+              "compare_branch": "draft-feature",
+              "description": "Draft updates for onboarding"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

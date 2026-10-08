@@ -1,0 +1,66 @@
+{
+  "accounts": [
+    {
+      "username": "protection-admin",
+      "email": "protection-admin@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true,
+      "repositories": [
+        {
+          "name": "branch-protection-demo",
+          "visibility": "public",
+          "default_branch": "main",
+          "branches": [
+            {
+              "name": "main",
+              "commits": [
+                {
+                  "message": "Add branch protection demo readme",
+                  "author": "protection-admin",
+                  "files": [
+                    {
+                      "path": "README.md",
+                      "content": "Branch protection demo"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "protection-status",
+              "commits": [
+                {
+                  "message": "Add protection status onboarding notes",
+                  "author": "protection-admin",
+                  "files": [
+                    {
+                      "path": "onboarding.md",
+                      "content": "Protection status onboarding"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "pull_requests": [
+            {
+              "title": "Protection status onboarding PR",
+              "status": "open",
+              "author": "protection-admin",
+              "base_branch": "main",
+              "compare_branch": "protection-status",
+              "description": "Onboards the branch protection status check",
+              "checks": [
+                {
+                  "name": "test",
+                  "status": "pending"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

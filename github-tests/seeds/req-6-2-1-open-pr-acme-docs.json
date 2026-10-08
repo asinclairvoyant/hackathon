@@ -1,0 +1,66 @@
+{
+  "accounts": [
+    {
+      "username": "pr-author",
+      "email": "pr-author@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    }
+  ],
+  "organizations": [
+    {
+      "name": "acme-demo",
+      "display_name": "Acme Demo",
+      "repositories": [
+        {
+          "name": "acme-docs",
+          "visibility": "public",
+          "default_branch": "main",
+          "branches": [
+            {
+              "name": "main",
+              "commits": [
+                {
+                  "message": "Document search flow",
+                  "author": "pr-author",
+                  "files": [
+                    {
+                      "path": "README.md",
+                      "content": "Document search flow"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "feature-onboarding",
+              "commits": [
+                {
+                  "message": "Improve onboarding docs",
+                  "author": "pr-author",
+                  "files": [
+                    {
+                      "path": "onboarding.md",
+                      "content": "Improved onboarding"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "pull_requests": [
+            {
+              "title": "Improve onboarding",
+              "status": "open",
+              "author": "pr-author",
+              "base_branch": "main",
+              "compare_branch": "feature-onboarding",
+              "description": "Improves the onboarding documentation"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

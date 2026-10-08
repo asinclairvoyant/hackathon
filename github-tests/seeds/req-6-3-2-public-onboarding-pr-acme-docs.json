@@ -1,0 +1,74 @@
+{
+  "accounts": [
+    {
+      "username": "public-pr-author",
+      "email": "public-pr-author@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    }
+  ],
+  "organizations": [
+    {
+      "name": "acme-demo",
+      "display_name": "Acme Demo",
+      "repositories": [
+        {
+          "name": "acme-docs",
+          "visibility": "public",
+          "default_branch": "main",
+          "branches": [
+            {
+              "name": "main",
+              "commits": [
+                {
+                  "message": "Document search flow",
+                  "author": "public-pr-author",
+                  "files": [
+                    {
+                      "path": "src/README.md",
+                      "content": "Document search flow"
+                    },
+                    {
+                      "path": "src/search.ts",
+                      "content": "export function search(query: string): string[] {\n  return [];\n}"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "feature-onboarding",
+              "commits": [
+                {
+                  "message": "Implement search indexing",
+                  "author": "public-pr-author",
+                  "files": [
+                    {
+                      "path": "src/README.md",
+                      "content": "Document search flow"
+                    },
+                    {
+                      "path": "src/search.ts",
+                      "content": "export function search(query: string): string[] {\n  return index.query(query);\n}\n\nexport function indexAll(): void {\n  index.rebuild();\n}"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "pull_requests": [
+            {
+              "title": "Public onboarding PR",
+              "status": "open",
+              "author": "public-pr-author",
+              "base_branch": "main",
+              "compare_branch": "feature-onboarding",
+              "description": "Public onboarding pull request"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

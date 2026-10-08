@@ -1,0 +1,36 @@
+{
+  "accounts": [
+    {
+      "username": "team-maintainer",
+      "email": "team-maintainer@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    }
+  ],
+  "organizations": [
+    {
+      "name": "acme-demo",
+      "display_name": "Acme Demo",
+      "members": [
+        {
+          "username": "team-maintainer",
+          "role": "Owner"
+        }
+      ],
+      "teams": [
+        {
+          "name": "platform-team"
+        },
+        {
+          "name": "frontend-team",
+          "parent": "platform-team"
+        },
+        {
+          "name": "frontend-child",
+          "parent": "frontend-team"
+        }
+      ]
+    }
+  ]
+}

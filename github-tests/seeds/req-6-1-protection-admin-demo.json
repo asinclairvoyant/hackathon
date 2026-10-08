@@ -1,0 +1,35 @@
+{
+  "accounts": [
+    {
+      "username": "protection-admin",
+      "email": "protection-admin@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true,
+      "repositories": [
+        {
+          "name": "branch-protection-demo",
+          "visibility": "public",
+          "default_branch": "main",
+          "branches": [
+            {
+              "name": "main",
+              "commits": [
+                {
+                  "message": "Add branch protection demo readme",
+                  "author": "protection-admin",
+                  "files": [
+                    {
+                      "path": "README.md",
+                      "content": "Branch protection demo"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

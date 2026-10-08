@@ -1,0 +1,17 @@
+{
+  "accounts": [
+    {
+      "username": "repo-owner",
+      "email": "repo-owner@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true,
+      "repositories": [
+        {
+          "name": "acme-docs",
+          "visibility": "public"
+        }
+      ]
+    }
+  ]
+}

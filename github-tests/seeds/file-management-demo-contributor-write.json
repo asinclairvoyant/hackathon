@@ -1,0 +1,47 @@
+{
+  "accounts": [
+    {
+      "username": "file-contributor",
+      "email": "file-contributor@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    }
+  ],
+  "organizations": [
+    {
+      "name": "file-management-org",
+      "display_name": "File Management",
+      "repositories": [
+        {
+          "name": "file-management-demo",
+          "visibility": "public",
+          "default_branch": "main",
+          "grants": [
+            {
+              "username": "file-contributor",
+              "role": "Write"
+            }
+          ],
+          "branches": [
+            {
+              "name": "main",
+              "commits": [
+                {
+                  "message": "Add file management demo readme",
+                  "author": "file-contributor",
+                  "files": [
+                    {
+                      "path": "README.md",
+                      "content": "File management demo"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

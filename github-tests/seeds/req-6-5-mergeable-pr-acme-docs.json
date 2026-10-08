@@ -1,0 +1,125 @@
+{
+  "accounts": [
+    {
+      "username": "mergeable-author",
+      "email": "mergeable-author@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    },
+    {
+      "username": "bob-reviewer",
+      "email": "bob-reviewer@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    },
+    {
+      "username": "pr-maintainer",
+      "email": "pr-maintainer@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    }
+  ],
+  "organizations": [
+    {
+      "name": "acme-demo",
+      "display_name": "Acme Demo",
+      "repositories": [
+        {
+          "name": "acme-docs",
+          "visibility": "public",
+          "default_branch": "main",
+          "grants": [
+            {
+              "username": "mergeable-author",
+              "role": "Write"
+            },
+            {
+              "username": "bob-reviewer",
+              "role": "Write"
+            },
+            {
+              "username": "pr-maintainer",
+              "role": "Maintain"
+            }
+          ],
+          "protection_rules": [
+            {
+              "branch_name_pattern": "main",
+              "require_approvals": 1,
+              "required_status_checks": ["test"]
+            }
+          ],
+          "branches": [
+            {
+              "name": "main",
+              "commits": [
+                {
+                  "message": "Document search flow",
+                  "author": "mergeable-author",
+                  "files": [
+                    {
+                      "path": "src/README.md",
+                      "content": "Document search flow"
+                    },
+                    {
+                      "path": "src/search.ts",
+                      "content": "export function search(query: string): string[] {\n  return [];\n}"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "feature-search",
+              "commits": [
+                {
+                  "message": "Implement search indexing",
+                  "author": "mergeable-author",
+                  "files": [
+                    {
+                      "path": "src/search.ts",
+                      "content": "export function search(query: string): string[] {\n  return index.query(query);\n}\n\nexport function indexAll(): void {\n  index.rebuild();\n}"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "pull_requests": [
+            {
+              "title": "Mergeable onboarding PR",
+              "status": "open",
+              "author": "mergeable-author",
+              "base_branch": "main",
+              "compare_branch": "feature-search",
+              "description": "Merges the search indexing change into main",
+              "checks": [
+                {
+                  "name": "test",
+                  "status": "success"
+                }
+              ],
+              "reviews": [
+                {
+                  "reviewer": "bob-reviewer",
+                  "decision": "approved"
+                }
+              ]
+            },
+            {
+              "title": "Fix search",
+              "status": "open",
+              "author": "mergeable-author",
+              "base_branch": "main",
+              "compare_branch": "feature-search",
+              "description": "Fixes search result ordering"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

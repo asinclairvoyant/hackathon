@@ -1,0 +1,39 @@
+{
+  "accounts": [
+    {
+      "username": "team-maintainer",
+      "email": "team-maintainer@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    },
+    {
+      "username": "bob-reviewer",
+      "email": "bob-reviewer@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    }
+  ],
+  "organizations": [
+    {
+      "name": "acme-demo",
+      "display_name": "Acme Demo",
+      "members": [
+        {
+          "username": "team-maintainer",
+          "role": "Owner"
+        },
+        {
+          "username": "bob-reviewer",
+          "role": "Member"
+        }
+      ],
+      "teams": [
+        {
+          "name": "frontend-team"
+        }
+      ]
+    }
+  ]
+}

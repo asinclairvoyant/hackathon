@@ -1,0 +1,20 @@
+{
+  "organizations": [
+    {
+      "name": "acme-demo",
+      "display_name": "Acme Demo",
+      "repositories": [
+        {
+          "name": "acme-docs",
+          "visibility": "public",
+          "issues": [
+            {
+              "title": "Improve onboarding",
+              "state": "open"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

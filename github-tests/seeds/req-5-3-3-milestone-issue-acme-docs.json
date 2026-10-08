@@ -1,0 +1,40 @@
+{
+  "accounts": [
+    {
+      "username": "issue-editor",
+      "email": "issue-editor@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    }
+  ],
+  "organizations": [
+    {
+      "name": "acme-demo",
+      "display_name": "Acme Demo",
+      "repositories": [
+        {
+          "name": "acme-docs",
+          "visibility": "public",
+          "milestones": [
+            {
+              "name": "v1.0"
+            }
+          ],
+          "grants": [
+            {
+              "username": "issue-editor",
+              "role": "Maintain"
+            }
+          ],
+          "issues": [
+            {
+              "title": "Milestone onboarding issue",
+              "state": "open"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

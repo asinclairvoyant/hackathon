@@ -1,0 +1,11 @@
+{
+  "accounts": [
+    {
+      "username": "recovery-invalid-code",
+      "email": "recovery-invalid-code@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    }
+  ]
+}

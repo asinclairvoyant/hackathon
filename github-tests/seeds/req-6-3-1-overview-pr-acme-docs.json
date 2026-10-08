@@ -1,0 +1,70 @@
+{
+  "accounts": [
+    {
+      "username": "overview-author",
+      "email": "overview-author@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    }
+  ],
+  "organizations": [
+    {
+      "name": "acme-demo",
+      "display_name": "Acme Demo",
+      "repositories": [
+        {
+          "name": "acme-docs",
+          "visibility": "public",
+          "default_branch": "main",
+          "branches": [
+            {
+              "name": "main",
+              "commits": [
+                {
+                  "message": "Document search flow",
+                  "author": "overview-author",
+                  "files": [
+                    {
+                      "path": "src/README.md",
+                      "content": "Document search flow"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "feature-overview",
+              "commits": [
+                {
+                  "message": "Add overview onboarding guide",
+                  "author": "overview-author",
+                  "files": [
+                    {
+                      "path": "src/README.md",
+                      "content": "Document search flow"
+                    },
+                    {
+                      "path": "onboarding.md",
+                      "content": "Overview onboarding guide"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "pull_requests": [
+            {
+              "title": "Overview onboarding PR",
+              "status": "open",
+              "author": "overview-author",
+              "base_branch": "main",
+              "compare_branch": "feature-overview",
+              "description": "Adds an onboarding overview"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "organizations": [
+    {
+      "name": "acme-demo",
+      "display_name": "Acme Demo",
+      "repositories": [
+        {
+          "name": "acme-docs",
+          "visibility": "public"
+        },
+        {
+          "name": "secret-research",
+          "visibility": "private"
+        }
+      ]
+    }
+  ]
+}

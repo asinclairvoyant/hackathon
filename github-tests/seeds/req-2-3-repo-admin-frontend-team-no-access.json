@@ -1,0 +1,34 @@
+{
+  "accounts": [
+    {
+      "username": "repo-admin",
+      "email": "repo-admin@example.test",
+      "password": "Valid-password-123!",
+      "verified": true,
+      "available": true
+    }
+  ],
+  "organizations": [
+    {
+      "name": "acme-demo",
+      "display_name": "Acme Demo",
+      "repositories": [
+        {
+          "name": "acme-docs",
+          "visibility": "public",
+          "grants": [
+            {
+              "username": "repo-admin",
+              "role": "Admin"
+            }
+          ]
+        }
+      ],
+      "teams": [
+        {
+          "name": "frontend-team"
+        }
+      ]
+    }
+  ]
+}
