@@ -876,9 +876,9 @@ def _test_locator_policy() -> str:
 def _existing_leaf_test_policy() -> str:
     return textwrap.dedent("""
         Check only THIS node's test directory and prescribed paths. If tests exist, read
-        and modify them to satisfy the latest YAML; if absent, create them. Preserve compatible
-        cases; add coverage by default, and change or remove an old test point only when a
-        requirement-document update makes it incorrect. Modified Feature
+        and modify them to satisfy the latest YAML; if absent, create them. You may add,
+        modify, rewrite, or remove existing test cases and assertions as needed to adapt
+        this node's tests to the latest requirements. Modified Feature
         Description supersedes only the behavior it explicitly changes. Old tests are reusable
         code, not an acceptance oracle. Keep the prescribed scenario/file mapping and scope;
         adapt differently named old cases into the prescribed files. Do not list the project's
@@ -1326,14 +1326,9 @@ def _test_prompt(
         create them for the new requirement. Old requirements are historical context, not
         an acceptance oracle; derive every assertion from the latest requirement.
 
-        Test points (existing cases and assertions) are ADD-ONLY by default: in the vast
-        majority of updates, add test points without modifying or deleting existing ones.
-        The SOLE exception is a requirement-document update that makes an old test point
-        incorrect. Only then may you change or remove that invalid point; preserve every
-        still-valid point. For each such exception, identify the affected old test point and
-        the specific old-to-new requirement change that invalidates it in your final report.
-        A failing implementation, convenience, or omission from a delta-only requirement
-        document is not such evidence. Never weaken or drop a valid point to make tests pass.
+        You may add, modify, rewrite, or remove existing test cases and assertions to adapt
+        this node's tests to the latest requirements. Cover every supplied scenario faithfully;
+        do not weaken requirement-based expectations merely to make a failing implementation pass.
 
         Ensure every listed test file exists and covers its latest assigned scenario; update
         an existing mapped file in place rather than recreating it unnecessarily. Create missing
