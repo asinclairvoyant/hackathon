@@ -262,7 +262,9 @@ class AgentEvolutionPlanTests(unittest.TestCase):
                     prompts.append(prompt)
                     self.pending_snapshot = self.baseline
                     return SimpleNamespace(error=None, final_response=json.dumps({
-                        "skipped_node_ids": plan["skipped_node_ids"], "decisions": plan["decisions"]}))
+                        "skipped_node_ids": plan["skipped_node_ids"], "decisions": [
+                            {key: value for key, value in decision.items() if key != "baseline_present"}
+                            for decision in plan["decisions"]]}))
 
                 def retry_unpromoted_probe_turn(self):
                     self.pending_snapshot = None
@@ -281,6 +283,8 @@ class AgentEvolutionPlanTests(unittest.TestCase):
             self.assertTrue((output / main.EVOLUTION_PLAN_PATH).is_file())
             saved = json.loads((output / main.EVOLUTION_PLAN_PATH).read_text())
             self.assertEqual(saved["skipped_node_ids"], ["A"])
+            self.assertEqual(saved["decisions"], plan["decisions"])
+            self.assertIn("runner confirms ./baseline-requirements.yaml exists", prompts[0])
             self.assertFalse((output / "baseline-requirements.yaml").exists())
             self.assertFalse((output / "requirements.yaml").exists())
             self.assertEqual((output / "app.js").read_text(), "inherited")
@@ -313,7 +317,7 @@ class AgentEvolutionPlanTests(unittest.TestCase):
                     self.pending_snapshot = self.baseline
                     return SimpleNamespace(error=None, final_response=json.dumps({
                         "skipped_node_ids": [], "decisions": [
-                            {"node_id": module.node_id, "baseline_present": False,
+                            {"node_id": module.node_id, "baseline_present": True,
                              "baseline_node_id": None, "status": "no_baseline"}
                             for module in modules],
                     }))
@@ -334,6 +338,7 @@ class AgentEvolutionPlanTests(unittest.TestCase):
             plan = json.loads((output / main.EVOLUTION_PLAN_PATH).read_text())
             self.assertEqual(plan["baseline_sha256"], None)
             self.assertEqual({item["status"] for item in plan["decisions"]}, {"no_baseline"})
+            self.assertTrue(all(item["baseline_present"] is False for item in plan["decisions"]))
 
     def test_skipped_nodes_are_not_reintroduced_by_initialized_global_regression(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -428,13 +433,15 @@ class AgentEvolutionPlanTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             IsolatedAgent._changed_files(scope, {"requirements.yaml": "old", "new.spec.js": "test"})
 
-    def test_probe_presence_mismatch_cannot_skip_a_node(self):
-        decision = {"node_id": "A", "baseline_present": False, "baseline_node_id": "A",
-                    "status": "unchanged", "reason": "Pretends baseline is unavailable"}
-        with self.assertRaises(RuntimeError):
+    def test_model_presence_field_is_ignored_but_actual_baseline_controls_skipping(self):
+        for reported_presence in [None, False, True, "true"]:
+            decision = {"node_id": "A", "baseline_present": reported_presence,
+                        "baseline_node_id": "A", "status": "unchanged"}
             main._validate_probe_decision(decision, "A", {"A"})
-        with self.assertRaises(RuntimeError):
-            main._validate_probe_decision(decision, "A", None)
+            with self.assertRaises(RuntimeError):
+                main._validate_probe_decision(decision, "A", None)
+            with self.assertRaises(RuntimeError):
+                main._validate_probe_decision(decision, "A", {"B"})
 
     def test_all_unchanged_nodes_do_not_start_design_dependencies_tests_or_final_repair(self):
         with tempfile.TemporaryDirectory() as directory:

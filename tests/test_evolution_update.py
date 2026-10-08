@@ -229,7 +229,7 @@ class EvolutionUpdateTests(unittest.TestCase):
                     self.pending_snapshot = self.baseline
                     return SimpleNamespace(error=None, final_response=json.dumps({
                         "skipped_node_ids": [], "decisions": [
-                            {"node_id": module.node_id, "baseline_present": True,
+                            {"node_id": module.node_id, "baseline_present": False,
                              "baseline_node_id": module.node_id, "status": "modified"} for module in modules],
                     }))
 
@@ -249,6 +249,7 @@ class EvolutionUpdateTests(unittest.TestCase):
             plan = json.loads((output / main.EVOLUTION_PLAN_PATH).read_text())
             self.assertEqual(plan["baseline_sha256"], hashlib.sha256(
                 (SOURCE / "baseline-requirements/sheet/requirements.yaml").read_bytes()).hexdigest())
+            self.assertTrue(all(item["baseline_present"] is True for item in plan["decisions"]))
 
     def test_design_and_reviewer_get_both_rounds_and_preserve_previous_docs(self):
         with tempfile.TemporaryDirectory() as directory:

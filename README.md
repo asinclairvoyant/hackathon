@@ -43,6 +43,8 @@ leaves. The runner validates complete coverage and consistency, saves the plan, 
 the remaining leaves in dependency order. A malformed result gets one correction turn for the
 complete result. With no initial-round document, the skip list is empty. Resume reuses a validated
 plan whose input hashes still match, including existing version-2 plans from earlier runs.
+The runner supplies document availability and fills `baseline_present` in the saved decisions;
+the probe does not report that field.
 
 Before the first remaining leaf, ONE persistent design session designs the probe-selected nodes
 in dependency order, one node per turn, skipping unchanged nodes. The design agent receives byte-for-byte copies of the current

@@ -4057,8 +4057,6 @@ def _validate_probe_decision(
     if not isinstance(decision, dict) or decision.get("node_id") != node_id:
         raise RuntimeError(f"Probe must return one decision for node {node_id}")
     present = baseline_ids is not None
-    if decision.get("baseline_present") is not present:
-        raise RuntimeError("Probe baseline-presence report does not match the provided document")
     status = decision.get("status")
     if not present:
         if status != "no_baseline" or decision.get("baseline_node_id") is not None:
@@ -4123,8 +4121,8 @@ def _evolution_comparison_instructions() -> str:
     return textwrap.dedent("""
         You are the independent, READ-ONLY probe agent. In ONE unified turn, judge ALL
         current leaf nodes listed by the runner before design, tests, or implementation.
-        Do not return a partial result or wait for separate node turns. First check whether
-        ./baseline-requirements.yaml exists. ./requirements.yaml is the current round.
+        Do not return a partial result or wait for separate node turns. The runner tells you
+        whether ./baseline-requirements.yaml exists. ./requirements.yaml is the current round.
         Without the baseline document, report no_baseline for EVERY listed node and an
         empty skipped_node_ids list; all nodes execute normally.
         If it exists, YOU must read and compare every listed node in both trees, using bounded
@@ -4144,12 +4142,13 @@ def _evolution_comparison_instructions() -> str:
         Do not decide from a supplied change list, IDs/names alone, or node counts.
         Return ONLY one JSON object with skipped_node_ids and decisions:
         {"skipped_node_ids": ["<unchanged-node-id>"], "decisions": [
-          {"node_id": "<node-id>", "baseline_present": true,
-           "baseline_node_id": "<same initial ID>", "status": "unchanged"}
+          {"node_id": "<node-id>", "baseline_node_id": "<same initial ID>",
+           "status": "unchanged"}
         ]}
         decisions must contain exactly one entry for EVERY listed node, with node_id,
-        baseline_present (true/false), baseline_node_id (same ID for unchanged, matched
+        baseline_node_id (same ID for unchanged, matched
         initial ID or null otherwise), and status (unchanged/modified/new/uncertain/no_baseline).
+        Do not output baseline_present; the runner fills it from actual document availability.
         Do not include reasons, explanations, or comparison narratives.
         skipped_node_ids must contain ALL and ONLY
         the nodes with status unchanged, without duplicates. Never skip modified, new, uncertain,
@@ -4190,7 +4189,9 @@ def _evolution_execution_modules(
             target_nodes = [{"node_id": module.node_id, "name": module.name} for module in modules]
             initial_prompt = (
                 f"Probe ALL {len(modules)} current leaf nodes in ONE unified comparison turn. "
-                "First check for ./baseline-requirements.yaml; if present compare every listed "
+                + ("The runner confirms ./baseline-requirements.yaml exists. " if baseline is not None else
+                   "The runner confirms there is no ./baseline-requirements.yaml. ")
+                + "If present compare every listed "
                 "node's two-round requirements, including ancestor/dependency constraints and scenarios. "
                 "Otherwise report no_baseline for every node. Return one JSON object containing "
                 "the complete decisions array and skipped_node_ids list. Do not edit or test anything. "
@@ -4219,7 +4220,10 @@ def _evolution_execution_modules(
                     prompt = (initial_prompt + f"\nYour unified result failed validation: {error}. "
                               "Return a complete replacement JSON result for ALL listed nodes, "
                               "including corrected decisions and skipped_node_ids. No edits or tests.")
-            decisions = comparison["decisions"]
+            # Document availability is runner-owned metadata, not a model judgment.
+            # Override legacy model fields as well as filling omitted fields.
+            decisions = [{**decision, "baseline_present": baseline is not None}
+                         for decision in comparison["decisions"]]
             for decision in decisions:
                 print(f"[codex][probe] node={decision['node_id']} baseline_present={decision['baseline_present']} "
                       f"decision={decision['status']}", flush=True)
